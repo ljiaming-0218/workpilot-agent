@@ -148,6 +148,34 @@ class VerifierReport(BaseModel):
     error: str | None = None
 
 
+class CrossServiceLink(BaseModel):
+    link_id: str
+    source_service: str
+    target_service: str
+    relation_type: Literal[
+        "shared_request_id",
+        "dependency_mention",
+        "temporal_overlap",
+        "handoff_followup",
+    ]
+    confidence: Literal["confirmed_link", "suspected_link", "temporal_coincidence"]
+    summary: str
+    evidence_ids: list[str] = Field(default_factory=list)
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class CrossServiceClaim(BaseModel):
+    claim_type: Literal["fact", "hypothesis", "recommendation"]
+    text: str = Field(min_length=1, max_length=700)
+    evidence_ids: list[str] = Field(min_length=2, max_length=8)
+
+
+class CrossServiceSynthesis(BaseModel):
+    summary: str = Field(min_length=1, max_length=800)
+    causal_chain: str | None = Field(default=None, max_length=500)
+    claims: list[CrossServiceClaim] = Field(default_factory=list, max_length=4)
+
+
 class AgentRunAccepted(BaseModel):
     run_id: int = Field(ge=1)
     request_id: str
@@ -194,3 +222,5 @@ class AgentResult(BaseModel):
     tool_budget: dict[str, int] | None = None
     verifier: VerifierReport | None = None
     model_budget: dict[str, int] | None = None
+    cross_service_links: list[CrossServiceLink] = Field(default_factory=list)
+    cross_service_summary: str | None = None

@@ -13,7 +13,7 @@ from backend.agent.risk import RiskChecker
 from backend.agent.router import IntentRouter
 from backend.schemas.agent import PlannerDecision, RoutingDecision
 from backend.services.agent_service import AgentExecutionError, execute_agent_run
-from backend.services.multi_agent_service import execute_multi_agent_run
+from backend.services.multi_agent_service import MultiAgentOptions, execute_multi_agent_run
 from backend.services.specialist_agent_service import execute_specialist_run
 from backend.services.run_event_service import RunEventBroker
 from backend.tools.registry import ToolRegistry
@@ -68,6 +68,10 @@ def execute_agent_run_background(
                     session, registry, risk_checker, run_id, request_id,
                     query, routing, planned, publish,
                     session_factory=session_factory,
+                    options=MultiAgentOptions(
+                        enable_cross_service_handoff=True,
+                        enable_cross_service_llm=True,
+                    ),
                     agents=agents,
                 )
             elif mode == "specialist":

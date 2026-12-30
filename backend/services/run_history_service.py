@@ -145,4 +145,6 @@ def get_agent_run_detail(session: Session, run_id: int) -> AgentRunDetail:
         "tool_budget": merged.get("tool_budget") if merged is not None else None,
         "verifier": merged.get("verifier") if merged is not None else None,
         "model_budget": merged.get("model_budget") if merged is not None else None,
+        "cross_service_links": merged.get("cross_service_links", []) if merged is not None else [],
+        "cross_service_summary": merged.get("cross_service_summary") if merged is not None else None,
     })

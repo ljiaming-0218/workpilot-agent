@@ -6,7 +6,7 @@ from copy import copy
 from time import perf_counter_ns
 from typing import Any, Protocol, TypeVar
 
-from openai import APITimeoutError, OpenAI, OpenAIError
+from openai import APITimeoutError, DefaultHttpxClient, OpenAI, OpenAIError
 from pydantic import BaseModel, ValidationError
 
 from backend.config import Settings
@@ -55,6 +55,7 @@ class LLMService:
             base_url=settings.llm_base_url,
             timeout=settings.llm_timeout,
             max_retries=settings.llm_max_retries,
+            http_client=DefaultHttpxClient(trust_env=settings.llm_trust_env),
         )
 
     def with_request_limits(self, *, timeout: float, max_retries: int,

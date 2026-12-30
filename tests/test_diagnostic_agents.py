@@ -103,6 +103,11 @@ def test_two_services_make_independent_decisions_and_review_controls_the_answer(
     def factory():
         session = MagicMock(spec=Session)
         session.__enter__.return_value = session
+        session.get.return_value = SimpleNamespace(
+            team_id=1, creator_user_id=1, service_scope_recorded=True,
+        )
+        session.scalar.return_value = SimpleNamespace(team_id=1, user_id=1)
+        session.scalars.side_effect = lambda *_args: ["order-service", "inventory-service"]
         return session
 
     query = "分析 order-service 和 inventory-service 的超时故障"

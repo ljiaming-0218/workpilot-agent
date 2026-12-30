@@ -84,9 +84,11 @@ def investigate_service(
     model_budget: ToolBudget | None = None,
     prior_evidence: list[dict[str, Any]] | None = None,
     event_sink: Callable[[dict[str, Any]], None] | None = None,
+    peer_handoff: dict[str, Any] | None = None,
+    initial_tool: str | None = None,
 ) -> InvestigationOutcome:
     """Own all mutable branch state; return events for parent-only Trace writes."""
-    task_id = "followup-1" if followup else f"service-{index}"
+    task_id = f"handoff-{index}" if peer_handoff is not None else ("followup-1" if followup else f"service-{index}")
     agent_id = f"investigator-{index}"
     task = AgentTaskResult(
         task_id=task_id, parent_task_id="supervisor", agent_id=agent_id,
@@ -96,11 +98,12 @@ def investigate_service(
     steps: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = InvestigationEvents(event_sink)
     deadline = min(monotonic() + TASK_DEADLINE_SECONDS, run_deadline or float("inf"))
-    next_tool: str | None = "query_error_logs"
-    decision_reason: str | None = None
+    next_tool: str | None = initial_tool or "query_error_logs"
+    decision_reason: str | None = peer_handoff.get("recommended_focus") if peer_handoff else None
     _event(events, "task_started", input_json={
         "agent_id": agent_id, "task_id": task_id, "service": service,
         "followup": followup,
+        **({"peer_handoff": peer_handoff} if peer_handoff is not None else {}),
     })
     with session_factory() as session:
         while next_tool is not None and task.attempts_used < local_limit:
@@ -110,7 +113,7 @@ def investigate_service(
             if monotonic() >= deadline:
                 task.stop_reason = "task_timeout"
                 break
-            inputs = _tool_inputs(next_tool, service, followup)
+            inputs = _tool_inputs(next_tool, service, followup, peer_handoff)
             definition = registry.get_tool(next_tool)
             if definition.risk_level != RiskLevel.LOW or not definition.enabled:
                 raise ValueError("Investigator selected a tool outside LOW read-only permission.")
@@ -214,7 +217,9 @@ def investigate_service(
                     task.gaps.append("logs_empty_in_initial_window")
                 break
             if agents is not None and model_budget is not None:
-                used_tools = {step["tool"] for step in steps}
+                used_tools = {step["tool"] for step in steps} | {
+                    item.get("tool") for item in (prior_evidence or []) if item.get("tool")
+                }
                 allowed = [tool for tool in ("search_tickets", "search_knowledge") if tool not in used_tools]
                 remaining = 0 if followup else min(local_limit-task.attempts_used, budget.limit-budget.used)
                 # An initial empty window needs one of the same three attempts
@@ -226,6 +231,7 @@ def investigate_service(
                     decision = agents.decide(
                         query, task, [*(prior_evidence or []), *observations],
                         remaining, allowed, model_budget, events,
+                        peer_handoff=peer_handoff,
                     )
                 except LLMServiceError:
                     task.model_source = "failed"
@@ -287,12 +293,20 @@ def _event(
                    "error": error, "occurred_ns": perf_counter_ns()})
 
 
-def _tool_inputs(tool: str, service: str, followup: bool) -> dict[str, Any]:
+def _tool_inputs(
+    tool: str,
+    service: str,
+    followup: bool,
+    peer_handoff: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if tool == "query_error_logs":
-        return {"service_name": service, "minutes": 1_440 if followup else 60,
+        wider = followup and (peer_handoff is None or bool(peer_handoff.get("wider_logs")))
+        return {"service_name": service, "minutes": 1_440 if wider else 60,
                 "limit": 20}
     if tool == "search_tickets":
         return {"service_name": service, "limit": 10}
+    if peer_handoff and peer_handoff.get("from_service"):
+        return {"query": f"{service} {peer_handoff['from_service']} 关联 超时 排查", "limit": 5}
     return {"query": f"{service} 故障排查", "limit": 5}
 
 

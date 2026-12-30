@@ -5,7 +5,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.models.enums import AgentRunStatus, RiskLevel
-from backend.schemas.agent import VerifierReport
+from backend.schemas.agent import CrossServiceLink, VerifierReport
 from backend.schemas.common import UtcDatetime
 
 
@@ -41,3 +41,5 @@ class AgentRunDetail(AgentRunSummary):
     tool_budget: dict[str, int] | None = None
     verifier: VerifierReport | None = None
     model_budget: dict[str, int] | None = None
+    cross_service_links: list[CrossServiceLink] = Field(default_factory=list)
+    cross_service_summary: str | None = None

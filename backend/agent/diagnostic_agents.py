@@ -8,8 +8,8 @@ from time import perf_counter_ns
 from typing import Any
 
 from backend.schemas.agent import (
-    AgentTaskResult, DiagnosticClaim, InvestigatorDecision, SemanticReview,
-    VerifiedClaim, VerifierReport,
+    AgentTaskResult, CrossServiceLink, CrossServiceSynthesis, DiagnosticClaim,
+    InvestigatorDecision, SemanticReview, VerifiedClaim, VerifierReport,
 )
 from backend.services.llm_service import LLMServiceError, StructuredLLM
 from backend.utils.trace_context import bind_trace_sink
@@ -18,6 +18,7 @@ from backend.utils.trace_context import bind_trace_sink
 PROMPTS = Path(__file__).resolve().parents[1] / "prompts"
 INVESTIGATOR_PROMPT = (PROMPTS / "service_investigator.txt").read_text(encoding="utf-8")
 VERIFIER_PROMPT = (PROMPTS / "semantic_verifier.txt").read_text(encoding="utf-8")
+CROSS_SERVICE_PROMPT = (PROMPTS / "cross_service_synthesis.txt").read_text(encoding="utf-8")
 NUMERIC_BOUNDS = (
     re.compile(r"(?:不低于|至少|大于等于|>=|at least|minimum(?: of)?)\s*(\d+(?:\.\d+)?)", re.I),
     re.compile(r"(?:不高于|至多|不超过|<=|at most|maximum(?: of)?)\s*(\d+(?:\.\d+)?)", re.I),
@@ -78,16 +79,19 @@ class DiagnosticAgents:
         self.llm = llm
 
     def decide(self, query: str, task: AgentTaskResult, evidence: list[dict[str, Any]],
-               remaining: int, allowed: list[str], model_budget, events) -> InvestigatorDecision:
+               remaining: int, allowed: list[str], model_budget, events,
+               peer_handoff: dict[str, Any] | None = None) -> InvestigatorDecision:
         if not model_budget.claim():
             raise LLMServiceError("Diagnostic model budget exhausted.")
-        payload = {
+        payload: dict[str, Any] = {
             "query": query, "service": task.service, "task_id": task.task_id,
             "observations": _snapshot(evidence), "failed_attempts": task.errors,
             "available_evidence_ids": [item["evidence_id"] for item in evidence],
             "remaining_tool_attempts": remaining,
             "allowed_next_tools": [*allowed, "stop"] if remaining > 0 else ["stop"],
         }
+        if peer_handoff is not None:
+            payload["peer_handoff"] = peer_handoff
         sink = _ModelTrace(events, "service_investigator", task.agent_id, task.task_id)
         with bind_trace_sink(sink):
             decision = self.llm.generate_structured(
@@ -102,10 +106,56 @@ class DiagnosticAgents:
             raise LLMServiceError("Investigator selected an unavailable next tool.")
         return decision
 
+    def synthesize_cross_service(
+        self,
+        query: str,
+        services: list[str],
+        links: list[CrossServiceLink],
+        evidence: list[dict[str, Any]],
+        model_budget,
+        events,
+    ) -> tuple[str | None, list[DiagnosticClaim]]:
+        if len(dict.fromkeys(services)) < 2 or not evidence or not model_budget.claim():
+            return None, []
+        ledger = {item["evidence_id"]: item for item in evidence if item.get("evidence_id")}
+        if len({item.get("service") for item in ledger.values()}) < 2:
+            return None, []
+        payload = {
+            "query": query,
+            "services": list(dict.fromkeys(services)),
+            "deterministic_links": [link.model_dump(mode="json") for link in links],
+            "observations": _snapshot(evidence),
+            "available_evidence_ids": list(ledger.keys()),
+        }
+        sink = _ModelTrace(events, "supervisor", "supervisor", "cross-service-1")
+        with bind_trace_sink(sink):
+            synthesis = self.llm.generate_structured(
+                CROSS_SERVICE_PROMPT,
+                json.dumps(payload, ensure_ascii=False),
+                CrossServiceSynthesis,
+            )
+        claims: list[DiagnosticClaim] = []
+        for index, item in enumerate(synthesis.claims, start=1):
+            if not set(item.evidence_ids) <= ledger.keys():
+                continue
+            cited_services = {ledger[eid].get("service") for eid in item.evidence_ids}
+            if len(cited_services) < 2:
+                continue
+            claims.append(DiagnosticClaim(
+                claim_id=f"supervisor:cross-service:claim-{index}",
+                claim_type=item.claim_type,
+                text=item.text,
+                evidence_ids=list(dict.fromkeys(item.evidence_ids)),
+            ))
+        summary = synthesis.causal_chain or synthesis.summary
+        return summary, claims
+
     def verify(self, tasks: list[AgentTaskResult], evidence: list[dict[str, Any]],
-               model_budget, events) -> VerifierReport:
+               model_budget, events, extra_claims: list[DiagnosticClaim] | None = None) -> VerifierReport:
         latest = {task.service: task for task in tasks if task.findings}
         proposed: list[DiagnosticClaim] = [claim for task in latest.values() for claim in task.findings]
+        if extra_claims:
+            proposed.extend(extra_claims)
         if not proposed:
             return VerifierReport(status="failed", error="NO_DIAGNOSTIC_CLAIMS")
         if not model_budget.claim():

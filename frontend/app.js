@@ -12,10 +12,15 @@ const state = {
   knowledge: [],
   busy: false,
   importing: false,
+  upgrading: false,
   user: null,
   teamId: null,
+  authMode: "login",
+  authOptions: null,
   collaboration: null,
   collaborationBusy: false,
+  highlightEvidenceId: null,
+  selectedCrossFilter: null,
 };
 
 const importExamples = {
@@ -81,6 +86,19 @@ const ui = {
   loginPassword: document.querySelector("#login-password"),
   loginError: document.querySelector("#login-error"),
   loginSubmit: document.querySelector("#login-submit"),
+  guestLogin: document.querySelector("#guest-login"),
+  authOptionsHint: document.querySelector("#auth-options-hint"),
+  usernameHint: document.querySelector("#username-hint"),
+  passwordHint: document.querySelector("#password-hint"),
+  guestPill: document.querySelector("#guest-pill"),
+  guestQuotaText: document.querySelector("#guest-quota-text"),
+  openUpgrade: document.querySelector("#open-upgrade"),
+  upgradeDialog: document.querySelector("#upgrade-dialog"),
+  upgradeForm: document.querySelector("#upgrade-form"),
+  upgradeUsername: document.querySelector("#upgrade-username"),
+  upgradePassword: document.querySelector("#upgrade-password"),
+  upgradeFeedback: document.querySelector("#upgrade-feedback"),
+  submitUpgrade: document.querySelector("#submit-upgrade"),
   accountControls: document.querySelector("#account-controls"),
   accountName: document.querySelector("#account-name"),
   teamSelect: document.querySelector("#team-select"),
@@ -97,6 +115,7 @@ const ui = {
   runIntent: document.querySelector("#run-intent"),
   runRouting: document.querySelector("#run-routing"),
   runSteps: document.querySelector("#run-steps"),
+  pipelineBar: document.querySelector("#pipeline-bar"),
   approvalPanel: document.querySelector("#approval-panel"),
   approvalReason: document.querySelector("#approval-reason"),
   planCount: document.querySelector("#plan-count"),
@@ -186,11 +205,56 @@ async function requestJson(path, options = {}) {
   return body.data ?? body;
 }
 
+function setAuthMode(mode) {
+  state.authMode = mode;
+  document.querySelectorAll(".auth-mode-tab").forEach((tab) => {
+    const active = tab.dataset.authMode === mode;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", String(active));
+  });
+  const isRegister = mode === "register";
+  ui.usernameHint.hidden = !isRegister;
+  ui.passwordHint.hidden = !isRegister;
+  ui.loginPassword.autocomplete = isRegister ? "new-password" : "current-password";
+  ui.loginSubmit.textContent = isRegister ? "注册并开通沙箱" : "登录进入控制台";
+  ui.loginError.textContent = "";
+}
+
+async function loadAuthOptions() {
+  try {
+    const opts = await requestJson("/auth/options");
+    state.authOptions = opts;
+    ui.guestLogin.hidden = !opts.allow_guest_demo;
+    const registerTab = document.querySelector('[data-auth-mode="register"]');
+    if (registerTab) registerTab.hidden = !opts.allow_self_register;
+    const parts = [];
+    if (opts.allow_guest_demo) parts.push(`访客含 ${opts.guest_run_limit} 次实时运行额度`);
+    parts.push(opts.llm_configured ? "已配置大模型网关" : "当前为规则/回退模式");
+    ui.authOptionsHint.textContent = parts.join(" · ");
+  } catch {
+    ui.authOptionsHint.textContent = "支持访客沙箱体验与个人账号登录";
+  }
+}
+
+function updateGuestBanner() {
+  const user = state.user;
+  if (!user || !user.is_guest) {
+    ui.guestPill.hidden = true;
+    return;
+  }
+  ui.guestPill.hidden = false;
+  const used = user.run_quota_used ?? 0;
+  const limit = user.run_quota_limit ?? 10;
+  const remaining = Math.max(0, limit - used);
+  ui.guestQuotaText.textContent = `访客沙箱 · 剩余 ${remaining}/${limit} 次运行`;
+}
+
 function showLogin() {
   state.user = null;
   state.teamId = null;
   ui.loginScreen.hidden = false;
   ui.accountControls.hidden = true;
+  ui.guestPill.hidden = true;
   ui.loginPassword.value = "";
 }
 
@@ -203,17 +267,23 @@ function resetTeamView() {
   ui.runStatus.textContent = "IDLE";
   ui.runStatus.className = "status-badge idle";
   ui.runRisk.textContent = "—";
+  ui.runRisk.className = "risk-badge";
   ui.runId.textContent = ui.runIntent.textContent = ui.runRouting.textContent = ui.runSteps.textContent = "—";
   ui.planCount.textContent = ui.evidenceCount.textContent = "0";
-  ui.contentView.replaceChildren(createElement("p", "empty-copy", "提交任务后查看调查结果。"));
+  ui.contentView.replaceChildren(emptyBlock("点击示例场景或从左侧打开运行记录，查看分支协作、跨服务关联与证据核验。"));
   ui.approvalPanel.hidden = true;
+  if (ui.pipelineBar) {
+    ui.pipelineBar.hidden = true;
+    ui.pipelineBar.replaceChildren();
+  }
+  state.selectedCrossFilter = null;
   renderTrace([]);
   renderRecentRuns();
 }
 
 function acceptUser(user) {
   state.user = user;
-  ui.accountName.textContent = user.username;
+  ui.accountName.textContent = user.is_guest ? `${user.username}（访客）` : user.username;
   ui.teamSelect.replaceChildren();
   for (const team of user.teams || []) {
     const option = document.createElement("option");
@@ -225,6 +295,7 @@ function acceptUser(user) {
   ui.accountControls.hidden = false;
   ui.loginScreen.hidden = true;
   ui.runButton.disabled = !state.teamId;
+  updateGuestBanner();
   resetTeamView();
   if (state.teamId) {
     loadBusinessData();
@@ -235,7 +306,19 @@ function acceptUser(user) {
   }
 }
 
+async function refreshProfile() {
+  try {
+    const user = await requestJson("/auth/me");
+    state.user = user;
+    ui.accountName.textContent = user.is_guest ? `${user.username}（访客）` : user.username;
+    updateGuestBanner();
+  } catch {
+    // Ignore transient refresh failures.
+  }
+}
+
 async function restoreSession() {
+  loadAuthOptions();
   try {
     acceptUser(await requestJson("/auth/me"));
   } catch {
@@ -243,16 +326,38 @@ async function restoreSession() {
   }
 }
 
+ui.guestLogin.addEventListener("click", async () => {
+  ui.guestLogin.disabled = true;
+  ui.loginError.textContent = "";
+  try {
+    const user = await requestJson("/auth/guest", { method: "POST" });
+    acceptUser(user);
+    showToast("已为你开通独立访客沙箱，可立即查看示例并运行调查。");
+  } catch (error) {
+    ui.loginError.textContent = error.message;
+  } finally {
+    ui.guestLogin.disabled = false;
+  }
+});
+
 ui.loginForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   ui.loginSubmit.disabled = true;
   ui.loginError.textContent = "";
+  const endpoint = state.authMode === "register" ? "/auth/register" : "/auth/login";
   try {
-    const user = await requestJson("/auth/login", {method: "POST", body: JSON.stringify({
-      username: ui.loginUsername.value.trim(), password: ui.loginPassword.value,
-    })});
+    const user = await requestJson(endpoint, {
+      method: "POST",
+      body: JSON.stringify({
+        username: ui.loginUsername.value.trim(),
+        password: ui.loginPassword.value,
+      }),
+    });
     ui.loginPassword.value = "";
     acceptUser(user);
+    if (state.authMode === "register") {
+      showToast("注册成功，已自动开通你的个人沙箱团队。");
+    }
   } catch (error) {
     ui.loginError.textContent = error.message;
   } finally {
@@ -262,7 +367,7 @@ ui.loginForm.addEventListener("submit", async (event) => {
 
 ui.logout.addEventListener("click", async () => {
   try {
-    await requestJson("/auth/logout", {method: "POST"});
+    await requestJson("/auth/logout", { method: "POST" });
     resetTeamView();
     showLogin();
   } catch (error) {
@@ -275,6 +380,52 @@ ui.teamSelect.addEventListener("change", () => {
   resetTeamView();
   loadBusinessData();
   loadRunHistory();
+});
+
+ui.openUpgrade.addEventListener("click", () => {
+  ui.upgradeFeedback.textContent = "";
+  ui.upgradeFeedback.className = "import-feedback";
+  ui.upgradeUsername.value = "";
+  ui.upgradePassword.value = "";
+  ui.upgradeDialog.showModal();
+});
+
+document.querySelector("#close-upgrade").addEventListener("click", () => {
+  if (!state.upgrading) ui.upgradeDialog.close();
+});
+document.querySelector("#cancel-upgrade").addEventListener("click", () => {
+  if (!state.upgrading) ui.upgradeDialog.close();
+});
+
+ui.upgradeForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (state.upgrading) return;
+  state.upgrading = true;
+  ui.submitUpgrade.disabled = true;
+  ui.upgradeFeedback.textContent = "正在绑定正式账号…";
+  ui.upgradeFeedback.className = "import-feedback";
+  try {
+    const user = await requestJson("/auth/upgrade", {
+      method: "POST",
+      body: JSON.stringify({
+        username: ui.upgradeUsername.value.trim(),
+        password: ui.upgradePassword.value,
+      }),
+    });
+    state.user = user;
+    ui.accountName.textContent = user.username;
+    updateGuestBanner();
+    const option = ui.teamSelect.querySelector(`option[value="${state.teamId}"]`);
+    if (option && user.teams?.[0]) option.textContent = user.teams[0].name;
+    ui.upgradeDialog.close();
+    showToast(`已升级为正式账号 ${user.username}，当前沙箱记录已保留。`);
+  } catch (error) {
+    ui.upgradeFeedback.textContent = error.message;
+    ui.upgradeFeedback.className = "import-feedback error";
+  } finally {
+    state.upgrading = false;
+    ui.submitUpgrade.disabled = false;
+  }
 });
 
 async function checkHealth() {
@@ -420,14 +571,17 @@ async function runAgent(event) {
       risk_reasons: [],
       steps_executed: 0,
       mode: "multi",
+      cross_service_links: [],
+      cross_service_summary: null,
     }, query);
     const result = await streamAgentRun(accepted, query);
     await loadRunHistory();
+    await refreshProfile();
     showToast(`Agent Run #${result.run_id} 已返回 ${result.status} 状态。`);
   } catch (error) {
     if (!submitted) ui.runTitle.textContent = "任务提交失败";
     ui.runStatus.textContent = submitted ? "进度中断 · 请刷新任务" : "提交失败";
-    ui.runStatus.className = "status-badge idle";
+    ui.runStatus.className = "status-badge failed";
     showToast(error.message, true);
   } finally {
     setBusy(false);
@@ -447,6 +601,7 @@ function streamAgentRun(accepted, query) {
     source.addEventListener("attempt", () => {
       if (state.result?.run_id !== accepted.run_id) return;
       state.trace = [];
+      renderPipeline();
       renderTrace();
     });
 
@@ -454,6 +609,7 @@ function streamAgentRun(accepted, query) {
       const progress = JSON.parse(event.data);
       if (state.result?.run_id !== accepted.run_id) return;
       state.trace.push(progress);
+      renderPipeline();
       renderTrace();
     });
 
@@ -491,6 +647,7 @@ function streamAgentRun(accepted, query) {
 function acceptResult(result, query) {
   state.result = result;
   state.collaboration = null;
+  state.selectedCrossFilter = null;
   state.activeContent = "plan";
   const existing = state.runs.findIndex((item) => (item.result?.run_id || item.summary?.id) === result.run_id);
   const runEntry = { query, result, trace: [], summary: { id: result.run_id, status: result.status, intent: result.intent } };
@@ -539,7 +696,122 @@ function renderResult() {
     button.classList.toggle("active", button.dataset.content === state.activeContent);
     button.setAttribute("aria-selected", String(button.dataset.content === state.activeContent));
   });
+  renderPipeline();
   renderRunContent();
+}
+
+const PIPELINE_STAGES = [
+  { id: "route", label: "路由 & 风控", short: "Route" },
+  { id: "dispatch", label: "Supervisor 拆分", short: "Dispatch" },
+  { id: "investigate", label: "并发分支取证", short: "Branches" },
+  { id: "correlate", label: "跨服务关联", short: "Correlate" },
+  { id: "verify", label: "独立证据核验", short: "Verify" },
+  { id: "synthesize", label: "结论发布", short: "Answer" },
+];
+
+function computePipelineState(result, events) {
+  const status = String(result?.status || "").toLowerCase();
+  const isRunning = ["running", "queued"].includes(status);
+  const isWaiting = status === "waiting_approval";
+  const isFailed = ["failed", "rejected", "cancelled"].includes(status);
+  const isDone = ["completed", "partial"].includes(status);
+
+  const hasEvent = (pred) => events.some(pred);
+  const routeDone = hasEvent((e) => ["intent_router", "planner", "risk_checker"].includes(e.node)) || Boolean(result?.intent);
+  const dispatchDone = hasEvent((e) => ["tasks_dispatched", "specialist_dispatched"].includes(e.event_type)) || (result?.agent_tasks || []).length > 0;
+  const investigateDone = hasEvent((e) => e.node === "service_investigator" || e.event_type === "tool_completed" || e.event_type === "specialist_result")
+    || (result?.evidence || []).length > 0;
+  const hasHandoff = hasEvent((e) => ["branch_handoff_dispatched", "followup_dispatched"].includes(e.event_type))
+    || (result?.agent_tasks || []).some((t) => String(t.task_id || "").startsWith("handoff-"));
+  const correlateDone = hasEvent((e) => ["cross_service_correlated", "branch_handoff_dispatched"].includes(e.event_type))
+    || (result?.cross_service_links || []).length > 0 || Boolean(result?.cross_service_summary);
+  const verifyDone = hasEvent((e) => ["review_completed", "review_failed"].includes(e.event_type) || e.node === "evidence_verifier")
+    || Boolean(result?.verifier);
+  const synthDone = hasEvent((e) => e.event_type === "results_merged") || (isDone && Boolean(result?.final_answer));
+
+  const flags = {
+    route: routeDone,
+    dispatch: dispatchDone,
+    investigate: investigateDone,
+    correlate: correlateDone,
+    verify: verifyDone,
+    synthesize: synthDone,
+  };
+
+  let activeId = null;
+  if (isRunning) {
+    if (!routeDone) activeId = "route";
+    else if (!dispatchDone) activeId = "dispatch";
+    else if (!correlateDone && !verifyDone) activeId = investigateDone ? "investigate" : "investigate";
+    else if (correlateDone && !verifyDone) activeId = hasHandoff ? "correlate" : "verify";
+    else if (verifyDone && !synthDone) activeId = "synthesize";
+    else activeId = "synthesize";
+  }
+
+  const stageStates = PIPELINE_STAGES.map((stage) => {
+    let stateName = "pending";
+    if (isWaiting) {
+      if (stage.id === "route") stateName = "done";
+      else if (stage.id === "dispatch") stateName = "waiting";
+    } else if (isRunning) {
+      if (stage.id === activeId) stateName = "active";
+      else if (flags[stage.id]) stateName = "done";
+    } else if (isDone) {
+      if (stage.id === "correlate" && !correlateDone) stateName = "skipped";
+      else if (stage.id === "verify" && result?.verifier?.status && result.verifier.status !== "completed") stateName = "warning";
+      else if (flags[stage.id] || stage.id === "synthesize" || stage.id === "route") stateName = "done";
+      else stateName = "skipped";
+    } else if (isFailed) {
+      if (flags[stage.id]) stateName = "done";
+      else if (!activeId) {
+        activeId = stage.id;
+        stateName = "failed";
+      }
+    }
+    return { ...stage, stateName, hasHandoff: stage.id === "correlate" && hasHandoff };
+  });
+
+  const lastEvent = events.length ? events[events.length - 1] : null;
+  return { stageStates, isRunning, isWaiting, lastEvent };
+}
+
+function renderPipeline() {
+  if (!ui.pipelineBar) return;
+  const result = state.result;
+  if (!result) {
+    ui.pipelineBar.hidden = true;
+    ui.pipelineBar.replaceChildren();
+    return;
+  }
+  ui.pipelineBar.hidden = false;
+  ui.pipelineBar.replaceChildren();
+
+  const events = state.trace || [];
+  const { stageStates, isRunning, isWaiting, lastEvent } = computePipelineState(result, events);
+
+  const track = createElement("div", "pipeline-track");
+  stageStates.forEach((stage, idx) => {
+    const step = createElement("div", `pipeline-step ${stage.stateName}`);
+    const dot = createElement("span", "pipeline-dot", stage.stateName === "done" ? "✓" : stage.stateName === "failed" ? "!" : String(idx + 1));
+    const label = createElement("span", "pipeline-label", stage.hasHandoff ? "关联 + Handoff" : stage.label);
+    step.append(dot, label);
+    track.append(step);
+  });
+  ui.pipelineBar.append(track);
+
+  if (isRunning) {
+    const ticker = createElement("div", "pipeline-ticker");
+    const pulse = createElement("span", "ticker-pulse");
+    const detailText = lastEvent
+      ? `正在执行：${humanize(lastEvent.node)} · ${lastEvent.event_type}${lastEvent.tool_name ? ` (${lastEvent.tool_name})` : ""} · 已接收 ${events.length} 条实时事件`
+      : (result.queue_status === "queued" ? "任务已进入异步队列，等待 Worker 认领执行…" : "正在初始化 Multi-Agent 编排流水线…");
+    ticker.append(pulse, createElement("span", "", detailText));
+    ui.pipelineBar.append(ticker);
+  } else if (isWaiting) {
+    const ticker = createElement("div", "pipeline-ticker waiting");
+    ticker.append(createElement("span", "", "流水线已暂停在风险审批节点，批准后将自动继续执行。"));
+    ui.pipelineBar.append(ticker);
+  }
 }
 
 function renderRunContent() {
@@ -548,47 +820,507 @@ function renderRunContent() {
   if (!result) return;
 
   if (state.activeContent === "plan") {
-    renderPlan(result.plan || [], result.agent_tasks || [], result.tool_budget, result.verifier);
+    renderPlan(
+      result.plan || [],
+      result.agent_tasks || [],
+      result.tool_budget,
+      result.verifier,
+      result.cross_service_links || [],
+      result.cross_service_summary,
+      result.model_budget,
+    );
   } else if (state.activeContent === "evidence") {
     renderEvidence(result.evidence || []);
   } else if (state.activeContent === "collaboration") {
     renderCollaboration();
   } else {
-    const answer = createElement("div", "answer-content", result.final_answer || "当前没有最终回答。");
-    ui.contentView.append(answer);
+    renderAnswer(result.final_answer);
   }
 }
 
-function renderPlan(plan, tasks = [], budget = null, verifier = null) {
+function jumpToEvidence(evidenceId) {
+  state.activeContent = "evidence";
+  state.highlightEvidenceId = evidenceId;
+  renderResult();
+  requestAnimationFrame(() => {
+    const target = document.getElementById(`evidence-card-${evidenceId}`);
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.classList.add("flash-highlight");
+      setTimeout(() => target.classList.remove("flash-highlight"), 2200);
+    }
+  });
+}
+
+function makeEvidencePill(evidenceId) {
+  const pill = createElement("button", "evidence-pill", evidenceId);
+  pill.type = "button";
+  pill.title = "点击查看对应原始证据";
+  pill.addEventListener("click", () => jumpToEvidence(evidenceId));
+  return pill;
+}
+
+function appendBudgetBar(container, label, used, limit) {
+  const row = createElement("div", "budget-meter");
+  const header = createElement("div", "budget-meter-head");
+  header.append(createElement("span", "", label), createElement("strong", "", `${used} / ${limit}`));
+  const track = createElement("div", "budget-track");
+  const fill = createElement("div", "budget-fill");
+  const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  fill.style.width = `${pct}%`;
+  if (pct >= 90) fill.classList.add("high");
+  track.append(fill);
+  row.append(header, track);
+  container.append(row);
+}
+
+const relationLabels = {
+  shared_request_id: "共享 request_id",
+  dependency_mention: "上下游依赖提及",
+  temporal_overlap: "时间窗重合",
+  handoff_followup: "跨分支协同补查",
+};
+
+const confidenceLabels = {
+  confirmed_link: "已确认关联",
+  suspected_link: "疑似依赖",
+  temporal_coincidence: "时间共现",
+};
+
+function buildCrossServiceGraph(crossLinks, tasks, onSelectFilter) {
+  const serviceMap = new Map();
+  const ensureService = (name) => {
+    if (!name) return;
+    if (!serviceMap.has(name)) {
+      serviceMap.set(name, { name, status: "completed", evidenceCount: 0, hasHandoff: false });
+    }
+    return serviceMap.get(name);
+  };
+
+  tasks.forEach((task) => {
+    const svc = ensureService(task.service);
+    if (!svc) return;
+    svc.evidenceCount += (task.evidence_ids || []).length;
+    if (String(task.task_id || "").startsWith("handoff-")) svc.hasHandoff = true;
+    if (task.status === "failed") svc.status = "failed";
+    else if (task.status === "partial" && svc.status !== "failed") svc.status = "partial";
+  });
+  crossLinks.forEach((link) => {
+    ensureService(link.source_service);
+    ensureService(link.target_service);
+  });
+
+  const nodes = [...serviceMap.values()];
+  if (nodes.length < 2) return null;
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const svgEl = (tag, attrs = {}, text = null) => {
+    const el = document.createElementNS(SVG_NS, tag);
+    Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, String(v)));
+    if (text !== null) el.textContent = text;
+    return el;
+  };
+
+  const width = 720;
+  const height = nodes.length === 2 ? 176 : nodes.length === 3 ? 236 : 250;
+  const nodeW = 178;
+  const nodeH = 56;
+  const positions = new Map();
+
+  if (nodes.length === 2) {
+    positions.set(nodes[0].name, { x: 145, y: height / 2 });
+    positions.set(nodes[1].name, { x: width - 145, y: height / 2 });
+  } else if (nodes.length === 3) {
+    positions.set(nodes[0].name, { x: 135, y: 74 });
+    positions.set(nodes[1].name, { x: width - 135, y: 74 });
+    positions.set(nodes[2].name, { x: width / 2, y: 184 });
+  } else {
+    const cols = Math.min(3, Math.ceil(nodes.length / 2));
+    nodes.forEach((node, idx) => {
+      const row = Math.floor(idx / cols);
+      const col = idx % cols;
+      const countInRow = row === 0 ? cols : nodes.length - cols;
+      const spacing = (width - 140) / Math.max(1, countInRow);
+      const x = 70 + spacing * (col + 0.5);
+      const y = row === 0 ? 72 : 186;
+      positions.set(node.name, { x, y });
+    });
+  }
+
+  const wrap = createElement("div", "causal-graph-wrap");
+  const svg = svgEl("svg", {
+    class: "causal-graph-svg",
+    viewBox: `0 0 ${width} ${height}`,
+    role: "img",
+    "aria-label": "跨服务因果与分支协同关系图",
+  });
+
+  const defs = svgEl("defs");
+  const markerSpecs = [
+    ["arrow-confirmed", "#42d99b"],
+    ["arrow-suspected", "#4cb8ff"],
+    ["arrow-temporal", "#f4bd62"],
+    ["arrow-handoff", "#5aa8ff"],
+  ];
+  markerSpecs.forEach(([id, color]) => {
+    const marker = svgEl("marker", {
+      id,
+      viewBox: "0 0 10 10",
+      refX: "8.5",
+      refY: "5",
+      markerWidth: "6",
+      markerHeight: "6",
+      orient: "auto-start-reverse",
+    });
+    marker.append(svgEl("path", { d: "M 0 1.2 L 9 5 L 0 8.8 z", fill: color }));
+    defs.append(marker);
+  });
+  svg.append(defs);
+
+  const pairCounts = new Map();
+  crossLinks.forEach((link, idx) => {
+    const a = positions.get(link.source_service);
+    const b = positions.get(link.target_service);
+    if (!a || !b || link.source_service === link.target_service) return;
+
+    const pairKey = [link.source_service, link.target_service].sort().join("::");
+    const seen = pairCounts.get(pairKey) || 0;
+    pairCounts.set(pairKey, seen + 1);
+
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const ux = dx / dist;
+    const uy = dy / dist;
+    const padStart = Math.abs(ux) > 0.65 ? nodeW / 2 + 6 : nodeH / 2 + 8;
+    const padEnd = padStart + 6;
+    const sx = a.x + ux * padStart;
+    const sy = a.y + uy * padStart;
+    const ex = b.x - ux * padEnd;
+    const ey = b.y - uy * padEnd;
+
+    const curveSign = seen % 2 === 0 ? -1 : 1;
+    const curveMag = 28 + Math.floor(seen / 2) * 26;
+    const mx = (sx + ex) / 2 - uy * curveMag * curveSign;
+    const my = (sy + ey) / 2 + ux * curveMag * curveSign;
+
+    const isHandoff = link.relation_type === "handoff_followup";
+    const styleKind = isHandoff
+      ? "handoff"
+      : link.confidence === "confirmed_link"
+        ? "confirmed"
+        : link.confidence === "suspected_link"
+          ? "suspected"
+          : "temporal";
+
+    const isSelected = state.selectedCrossFilter?.type === "edge" && state.selectedCrossFilter.index === idx;
+    const edgeGroup = svgEl("g", {
+      class: `graph-edge ${styleKind}${isSelected ? " selected" : ""}`,
+      tabindex: "0",
+      role: "button",
+      "aria-label": `${link.source_service} 到 ${link.target_service}：${relationLabels[link.relation_type] || link.relation_type}`,
+    });
+
+    edgeGroup.append(svgEl("path", {
+      class: "graph-edge-hit",
+      d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
+    }));
+    edgeGroup.append(svgEl("path", {
+      class: "graph-edge-path",
+      d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
+      "marker-end": `url(#arrow-${styleKind})`,
+    }));
+
+    const lx = (sx + 2 * mx + ex) / 4;
+    const ly = (sy + 2 * my + ey) / 4;
+    const labelText = relationLabels[link.relation_type] || link.relation_type;
+    const pillW = Math.max(76, labelText.length * 10 + 18);
+    edgeGroup.append(svgEl("rect", {
+      class: "graph-edge-pill",
+      x: (lx - pillW / 2).toFixed(1),
+      y: (ly - 10).toFixed(1),
+      width: pillW,
+      height: 20,
+      rx: 10,
+    }));
+    edgeGroup.append(svgEl("text", {
+      class: "graph-edge-label",
+      x: lx.toFixed(1),
+      y: (ly + 3.5).toFixed(1),
+      "text-anchor": "middle",
+    }, labelText));
+
+    const toggleEdge = () => {
+      const next = isSelected ? null : { type: "edge", index: idx, label: `${link.source_service} → ${link.target_service}` };
+      onSelectFilter(next);
+    };
+    edgeGroup.addEventListener("click", toggleEdge);
+    edgeGroup.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleEdge();
+      }
+    });
+    svg.append(edgeGroup);
+  });
+
+  nodes.forEach((node) => {
+    const pos = positions.get(node.name);
+    if (!pos) return;
+    const isSelected = state.selectedCrossFilter?.type === "service" && state.selectedCrossFilter.service === node.name;
+    const g = svgEl("g", {
+      class: `graph-node ${node.status}${isSelected ? " selected" : ""}`,
+      transform: `translate(${(pos.x - nodeW / 2).toFixed(1)}, ${(pos.y - nodeH / 2).toFixed(1)})`,
+      tabindex: "0",
+      role: "button",
+      "aria-label": `筛选与 ${node.name} 相关的线索`,
+    });
+
+    g.append(svgEl("rect", {
+      class: "graph-node-box",
+      width: nodeW,
+      height: nodeH,
+      rx: 10,
+    }));
+    g.append(svgEl("circle", {
+      class: `graph-node-dot ${node.status}`,
+      cx: 16,
+      cy: 20,
+      r: 4.5,
+    }));
+    const displayName = node.name.length > 20 ? `${node.name.slice(0, 19)}…` : node.name;
+    g.append(svgEl("text", {
+      class: "graph-node-title",
+      x: 28,
+      y: 24,
+    }, displayName));
+    const subText = `EV ×${node.evidenceCount}${node.hasHandoff ? " · 协同补查" : ""}`;
+    g.append(svgEl("text", {
+      class: "graph-node-sub",
+      x: 28,
+      y: 42,
+    }, subText));
+
+    const toggleNode = () => {
+      const next = isSelected ? null : { type: "service", service: node.name, label: node.name };
+      onSelectFilter(next);
+    };
+    g.addEventListener("click", toggleNode);
+    g.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleNode();
+      }
+    });
+    svg.append(g);
+  });
+
+  wrap.append(svg);
+
+  const legend = createElement("div", "causal-graph-legend");
+  legend.append(
+    createElement("span", "legend-item confirmed", "实线 · 共享 request_id"),
+    createElement("span", "legend-item suspected", "虚线 · 上下游依赖"),
+    createElement("span", "legend-item temporal", "点线 · 时间共现"),
+    createElement("span", "legend-item handoff", "蓝线 · Handoff 补查"),
+  );
+  if (state.selectedCrossFilter) {
+    const clearBtn = createElement("button", "graph-clear-btn", `已筛选：${state.selectedCrossFilter.label} ×`);
+    clearBtn.type = "button";
+    clearBtn.addEventListener("click", () => onSelectFilter(null));
+    legend.append(clearBtn);
+  }
+  wrap.append(legend);
+  return wrap;
+}
+
+function summarizeAnswerPreview(rawText) {
+  if (!rawText) return "";
+  const lines = String(rawText)
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^#{1,4}\s*/, "").replace(/^[-*]\s+/, "").replace(/\*\*/g, "").trim())
+    .filter((line) => line && !(line.endsWith("：") && line.length <= 24));
+  const snippet = lines.slice(0, 2).join(" ");
+  return snippet.length > 180 ? `${snippet.slice(0, 179)}…` : snippet;
+}
+
+function renderPlan(
+  plan,
+  tasks = [],
+  budget = null,
+  verifier = null,
+  crossLinks = [],
+  crossSummary = null,
+  modelBudget = null,
+) {
+  if (state.result?.final_answer) {
+    const banner = createElement("section", "conclusion-banner");
+    const head = createElement("div", "conclusion-banner-head");
+    const left = createElement("div", "conclusion-banner-title");
+    left.append(createElement("span", "eyebrow", "EXECUTIVE SUMMARY"), createElement("strong", "", "排查结论速览"));
+    const actions = createElement("div", "conclusion-banner-actions");
+    if (verifier?.claims?.length) {
+      const supported = verifier.claims.filter((c) => c.support === "supported").length;
+      const unverified = verifier.claims.filter((c) => c.support === "unverified").length;
+      const unsupported = verifier.claims.filter((c) => c.support === "unsupported").length;
+      actions.append(createElement("span", "badge-tag confirmed_link", `${supported} 已支持`));
+      if (unverified) actions.append(createElement("span", "badge-tag temporal_coincidence", `${unverified} 待核验`));
+      if (unsupported) actions.append(createElement("span", "claim-support unsupported", `${unsupported} 未支持`));
+    }
+    const openAns = createElement("button", "secondary-button compact-btn", "查看完整报告 →");
+    openAns.type = "button";
+    openAns.addEventListener("click", () => {
+      state.activeContent = "answer";
+      renderResult();
+    });
+    actions.append(openAns);
+    head.append(left, actions);
+    const preview = createElement("p", "conclusion-banner-copy");
+    appendRichInline(preview, summarizeAnswerPreview(state.result.final_answer));
+    banner.append(head, preview);
+    ui.contentView.append(banner);
+  }
+
+  if (budget || modelBudget) {
+    const meters = createElement("div", "budget-strip");
+    if (budget) appendBudgetBar(meters, "Tool Budget", budget.used, budget.limit);
+    if (modelBudget) appendBudgetBar(meters, "Model Calls", modelBudget.used, modelBudget.limit);
+    ui.contentView.append(meters);
+  }
+
+  if (crossSummary || crossLinks.length) {
+    const box = createElement("section", "section-card cross-card");
+    const head = createElement("div", "section-card-head");
+    head.append(createElement("strong", "", "跨服务因果图与分支交互"));
+    head.append(createElement("span", "count-pill", `${crossLinks.length} 条线索`));
+    box.append(head);
+    if (crossSummary) {
+      box.append(createElement("p", "cross-summary", crossSummary));
+    }
+
+    const graph = buildCrossServiceGraph(crossLinks, tasks, (nextFilter) => {
+      state.selectedCrossFilter = nextFilter;
+      renderRunContent();
+    });
+    if (graph) box.append(graph);
+
+    if (crossLinks.length) {
+      const list = createElement("div", "cross-links-list");
+      const filter = state.selectedCrossFilter;
+      const visibleLinks = crossLinks
+        .map((link, idx) => ({ link, idx }))
+        .filter(({ link, idx }) => {
+          if (!filter) return true;
+          if (filter.type === "edge") return idx === filter.index;
+          if (filter.type === "service") {
+            return link.source_service === filter.service || link.target_service === filter.service;
+          }
+          return true;
+        });
+
+      visibleLinks.forEach(({ link }) => {
+        const card = createElement("article", `cross-link-item ${link.confidence || ""}${filter ? " highlighted" : ""}`);
+        const top = createElement("div", "cross-link-top");
+        top.append(
+          createElement("span", "cross-route", `${link.source_service} ──▶ ${link.target_service}`),
+          createElement("span", `badge-tag ${link.confidence || ""}`, `${relationLabels[link.relation_type] || link.relation_type} · ${confidenceLabels[link.confidence] || link.confidence}`),
+        );
+        card.append(top, createElement("p", "cross-link-body", link.summary));
+        if ((link.evidence_ids || []).length) {
+          const refs = createElement("div", "pill-row");
+          link.evidence_ids.forEach((eid) => refs.append(makeEvidencePill(eid)));
+          card.append(refs);
+        }
+        list.append(card);
+      });
+      box.append(list);
+    }
+    ui.contentView.append(box);
+  }
+
   if (tasks.length) {
-    const section = createElement("div", "task-summary");
-    section.append(createElement("strong", "", "Agent 任务"));
-    if (budget) section.append(createElement("p", "", `工具预算：${budget.used} / ${budget.limit} 次尝试`));
+    const section = createElement("section", "section-card");
+    const head = createElement("div", "section-card-head");
+    head.append(createElement("strong", "", "分支 Agent 执行状态"));
+    head.append(createElement("span", "count-pill", `${tasks.length} 个任务`));
+    section.append(head);
+
+    const grid = createElement("div", "branch-grid");
     tasks.forEach((task) => {
-      const detail = task.agent_id === "workflow_specialist"
-        ? `执行 ${task.attempts_used} 步`
-        : `证据 ${task.evidence_ids.length} 条 · 尝试 ${task.attempts_used} 次`;
-      const row = createElement("p", "", `${task.agent_id} → ${task.service} · ${task.status} · ${task.stop_reason} · ${detail}`);
-      if (task.errors.length) row.append(createElement("span", "", ` · 错误 ${task.errors.join(", ")}`));
-      section.append(row);
+      const card = createElement("article", `branch-card ${statusClass(task.status)}`);
+      const isHandoff = String(task.task_id || "").startsWith("handoff-");
+      const top = createElement("div", "branch-top");
+      top.append(createElement("strong", "", task.service));
+      const tag = createElement("span", `status-badge ${statusClass(task.status)}`, task.status.toUpperCase());
+      top.append(tag);
+      card.append(top);
+
+      const meta = createElement("div", "branch-meta");
+      meta.append(createElement("span", "", `${task.agent_id} (${task.task_id})${isHandoff ? " · 协同补查" : ""}`));
+      meta.append(createElement("span", "", `证据 ${task.evidence_ids.length} · 尝试 ${task.attempts_used} 次 · ${task.stop_reason}`));
+      card.append(meta);
+
+      if (task.summary) {
+        card.append(createElement("p", "branch-summary", task.summary));
+      }
+      if ((task.gaps || []).length) {
+        card.append(createElement("p", "branch-note warning", `缺口：${task.gaps.join("；")}`));
+      }
+      if ((task.errors || []).length) {
+        card.append(createElement("p", "branch-note danger", `错误：${task.errors.join(", ")}`));
+      }
+      grid.append(card);
     });
+    section.append(grid);
     ui.contentView.append(section);
   }
+
   if (verifier) {
-    const section = createElement("div", "task-summary");
-    section.append(createElement("strong", "", `证据核验：${verifier.status}`));
-    if (verifier.error) section.append(createElement("p", "", verifier.error));
-    (verifier.claims || []).forEach((claim) => {
-      section.append(createElement("p", "", `${claim.claim_id} · ${claim.claim_type} · ${claim.support} · ${claim.text} · ${claim.reason} · ${claim.evidence_ids.join(", ")}`));
-    });
+    const section = createElement("section", "section-card");
+    const head = createElement("div", "section-card-head");
+    head.append(createElement("strong", "", "Evidence Verifier 独立核验"));
+    head.append(createElement("span", `status-badge ${verifier.status === "completed" ? "completed" : "failed"}`, verifier.status.toUpperCase()));
+    section.append(head);
+    if (verifier.error) section.append(createElement("p", "branch-note danger", verifier.error));
+    if ((verifier.claims || []).length) {
+      const list = createElement("div", "verifier-grid");
+      const typeLabel = { fact: "事实", hypothesis: "假设", recommendation: "建议" };
+      const supportLabel = { supported: "SUPPORTED", unverified: "UNVERIFIED", unsupported: "UNSUPPORTED" };
+      verifier.claims.forEach((claim) => {
+        const card = createElement("article", `claim-card ${claim.support}`);
+        const top = createElement("div", "claim-top");
+        top.append(
+          createElement("span", `claim-support ${claim.support}`, supportLabel[claim.support] || claim.support),
+          createElement("span", "claim-type", typeLabel[claim.claim_type] || claim.claim_type),
+          createElement("span", "claim-id", claim.claim_id),
+        );
+        card.append(top, createElement("p", "claim-text", claim.text));
+        if (claim.reason) card.append(createElement("p", "claim-reason", `核验说明：${claim.reason}`));
+        if ((claim.evidence_ids || []).length) {
+          const refs = createElement("div", "pill-row");
+          claim.evidence_ids.forEach((eid) => refs.append(makeEvidencePill(eid)));
+          card.append(refs);
+        }
+        list.append(card);
+      });
+      section.append(list);
+    }
     ui.contentView.append(section);
   }
+
   if (!plan.length) {
     ui.contentView.append(emptyBlock(state.result?.status === "running"
       ? "任务排队或执行中，计划在结果发布后显示。"
       : "当前没有已发布的工具计划。"));
     return;
   }
+
+  const planSection = createElement("section", "section-card");
+  const head = createElement("div", "section-card-head");
+  head.append(createElement("strong", "", "工具执行轨迹"));
+  head.append(createElement("span", "count-pill", `${plan.length} 步`));
+  planSection.append(head);
+
   const list = createElement("ol", "plan-list");
   plan.forEach((step, index) => {
     const item = createElement("li", "plan-step");
@@ -599,7 +1331,224 @@ function renderPlan(plan, tasks = [], budget = null, verifier = null) {
     item.append(body);
     list.append(item);
   });
-  ui.contentView.append(list);
+  planSection.append(list);
+  ui.contentView.append(planSection);
+}
+
+function appendRichInline(parent, text) {
+  const tokenPattern = /\[(?:证据[:：\s]+([^\]]+)|(EV-[A-Za-z0-9_-]+))\]|`([^`]+)`|\*\*([^*]+)\*\*/g;
+  let lastIndex = 0;
+  let match;
+  while ((match = tokenPattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      parent.append(document.createTextNode(text.slice(lastIndex, match.index)));
+    }
+    if (match[1] || match[2]) {
+      const rawIds = match[1] || match[2];
+      const ids = rawIds.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean);
+      const wrap = createElement("span", "inline-citations");
+      ids.forEach((id) => wrap.append(makeEvidencePill(id)));
+      parent.append(wrap);
+    } else if (match[3]) {
+      parent.append(createElement("code", "inline-code", match[3]));
+    } else if (match[4]) {
+      const strong = createElement("strong");
+      appendRichInline(strong, match[4]);
+      parent.append(strong);
+    }
+    lastIndex = tokenPattern.lastIndex;
+  }
+  if (lastIndex < text.length) {
+    parent.append(document.createTextNode(text.slice(lastIndex)));
+  }
+}
+
+function buildMarkdownReport(result, rawAnswer) {
+  const currentRun = state.runs.find((item) => (item.result?.run_id || item.summary?.id) === result?.run_id);
+  const lines = [
+    `# WorkPilot 故障排查报告 #${result?.run_id ?? "—"}`,
+    "",
+    `- **任务描述**：${currentRun?.query || "—"}`,
+    `- **状态 / 风险**：${result?.status || "—"} / ${result?.risk_level || "—"}`,
+    `- **路由 / 模式**：${result?.intent || "—"} (${result?.mode || "multi"})`,
+    `- **导出时间**：${formatBeijing(new Date().toISOString())}`,
+    "",
+  ];
+  if (result?.cross_service_summary || (result?.cross_service_links || []).length) {
+    lines.push("## 跨服务关联摘要", "");
+    if (result.cross_service_summary) lines.push(result.cross_service_summary, "");
+    (result.cross_service_links || []).forEach((link) => {
+      lines.push(`- **${link.source_service} → ${link.target_service}** (${relationLabels[link.relation_type] || link.relation_type} · ${confidenceLabels[link.confidence] || link.confidence})：${link.summary} [${(link.evidence_ids || []).join(", ")}]`);
+    });
+    lines.push("");
+  }
+  lines.push("## 最终排查结论", "", String(rawAnswer || ""), "");
+  if (result?.verifier?.claims?.length) {
+    lines.push("## Evidence Verifier 核验清单", "");
+    result.verifier.claims.forEach((claim) => {
+      lines.push(`- [${String(claim.support || "").toUpperCase()}] (${claim.claim_id}) ${claim.text}${claim.evidence_ids?.length ? ` — 证据: ${claim.evidence_ids.join(", ")}` : ""}`);
+    });
+    lines.push("");
+  }
+  if ((result?.evidence || []).length) {
+    lines.push("## 原始证据索引", "");
+    result.evidence.forEach((ev, idx) => {
+      const eid = ev.evidence_id || `Evidence-${idx + 1}`;
+      const count = (ev.output?.items || []).length;
+      lines.push(`- **${eid}** · ${ev.service || "unknown"} · ${ev.tool || ev.source || "result"}（${count} 条记录）`);
+    });
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+function downloadTextFile(filename, content) {
+  const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function renderAnswer(rawText) {
+  if (!rawText) {
+    ui.contentView.append(emptyBlock("当前没有最终回答。"));
+    return;
+  }
+
+  const toolbar = createElement("div", "answer-toolbar");
+  const stats = createElement("div", "answer-toolbar-stats");
+  const verifier = state.result?.verifier;
+  if (verifier?.claims?.length) {
+    const supported = verifier.claims.filter((c) => c.support === "supported").length;
+    const unverified = verifier.claims.filter((c) => c.support === "unverified").length;
+    const unsupported = verifier.claims.filter((c) => c.support === "unsupported").length;
+    stats.append(createElement("span", "badge-tag confirmed_link", `核验支持 ${supported}`));
+    if (unverified) stats.append(createElement("span", "badge-tag temporal_coincidence", `待核验 ${unverified}`));
+    if (unsupported) stats.append(createElement("span", "claim-support unsupported", `未支持 ${unsupported}`));
+  }
+  stats.append(createElement("span", "count-pill", `证据 ${(state.result?.evidence || []).length} 条`));
+
+  const actions = createElement("div", "answer-toolbar-actions");
+  const copyBtn = createElement("button", "secondary-button compact-btn", "复制回答");
+  copyBtn.type = "button";
+  copyBtn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(String(rawText));
+      showToast("已复制最终回答到剪贴板。");
+    } catch {
+      showToast("浏览器未允许访问剪贴板。", true);
+    }
+  });
+  const exportBtn = createElement("button", "secondary-button compact-btn");
+  exportBtn.type = "button";
+  const dlIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const dlUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  dlUse.setAttribute("href", "#icon-download");
+  dlIcon.append(dlUse);
+  exportBtn.append(dlIcon, createElement("span", "", "导出报告 (.md)"));
+  exportBtn.addEventListener("click", () => {
+    const md = buildMarkdownReport(state.result, rawText);
+    downloadTextFile(`workpilot-run-${state.result?.run_id || "report"}.md`, md);
+    showToast("已导出 Markdown 排查报告。");
+  });
+  actions.append(copyBtn, exportBtn);
+  toolbar.append(stats, actions);
+  ui.contentView.append(toolbar);
+
+  const container = createElement("div", "answer-structured");
+  const lines = String(rawText).split(/\r?\n/);
+  let currentCard = null;
+  let currentList = null;
+  let currentListTag = null;
+  let inCodeBlock = false;
+  let codeLines = [];
+
+  const ensureCard = (heading) => {
+    currentList = null;
+    currentListTag = null;
+    currentCard = createElement("section", "answer-section");
+    if (heading) currentCard.append(createElement("h3", "answer-heading", heading));
+    container.append(currentCard);
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.startsWith("```")) {
+      if (!inCodeBlock) {
+        inCodeBlock = true;
+        codeLines = [];
+      } else {
+        if (!currentCard) ensureCard("调查结论摘要");
+        currentList = null;
+        currentListTag = null;
+        const pre = createElement("pre", "answer-code");
+        pre.append(createElement("code", "", codeLines.join("\n")));
+        currentCard.append(pre);
+        inCodeBlock = false;
+        codeLines = [];
+      }
+      continue;
+    }
+    if (inCodeBlock) {
+      codeLines.push(rawLine);
+      continue;
+    }
+    if (!trimmed) {
+      currentList = null;
+      currentListTag = null;
+      continue;
+    }
+
+    const mdHeading = trimmed.match(/^#{1,4}\s+(.+)$/);
+    const isColonHeading = trimmed.endsWith("：") && !trimmed.startsWith("-") && !trimmed.startsWith("*") && !/^\d+\.\s/.test(trimmed) && trimmed.length <= 28;
+    if (mdHeading) {
+      ensureCard(mdHeading[1].replace(/\*\*/g, "").trim());
+      continue;
+    }
+    if (isColonHeading) {
+      ensureCard(trimmed.slice(0, -1));
+      continue;
+    }
+    if (!currentCard) ensureCard("调查结论摘要");
+
+    const ulMatch = trimmed.match(/^[-*]\s+(.+)$/);
+    const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
+    if (ulMatch || olMatch) {
+      const wantTag = olMatch ? "ol" : "ul";
+      if (!currentList || currentListTag !== wantTag) {
+        currentList = createElement(wantTag, `answer-list${olMatch ? " ordered" : ""}`);
+        currentListTag = wantTag;
+        currentCard.append(currentList);
+      }
+      const li = createElement("li");
+      appendRichInline(li, (ulMatch || olMatch)[1]);
+      currentList.append(li);
+    } else if (trimmed.startsWith("> ")) {
+      currentList = null;
+      currentListTag = null;
+      const quote = createElement("blockquote", "answer-quote");
+      appendRichInline(quote, trimmed.slice(2));
+      currentCard.append(quote);
+    } else {
+      currentList = null;
+      currentListTag = null;
+      const p = createElement("p", "answer-para");
+      appendRichInline(p, trimmed);
+      currentCard.append(p);
+    }
+  }
+  if (inCodeBlock && codeLines.length) {
+    if (!currentCard) ensureCard("调查结论摘要");
+    const pre = createElement("pre", "answer-code");
+    pre.append(createElement("code", "", codeLines.join("\n")));
+    currentCard.append(pre);
+  }
+  ui.contentView.append(container);
 }
 
 function renderEvidence(evidence) {
@@ -609,13 +1558,63 @@ function renderEvidence(evidence) {
   }
   const list = createElement("div", "evidence-list");
   evidence.forEach((item, index) => {
-    const row = createElement("article", "evidence-item");
-    row.append(createElement("strong", "", `${item.evidence_id || `Evidence ${index + 1}`} · ${item.service || ""} · ${humanize(item.tool || item.source || "result")}`));
-    const ids = item.source_record_ids || (item.output?.items || []).map((record) => record.id ?? record.document_id).filter((id) => id != null);
-    row.append(createElement("p", "evidence-source", `记录来源：${humanize(item.tool || "unknown")} · 原始记录 ID：${ids.join(", ") || "无"}。空查询仅表示未检索到相关记录。`));
-    const pre = createElement("pre", "", prettyJson(item));
-    row.append(pre);
-    list.append(row);
+    const eid = item.evidence_id || `Evidence-${index + 1}`;
+    const card = createElement("article", "evidence-item");
+    card.id = `evidence-card-${eid}`;
+    if (state.highlightEvidenceId === eid) card.classList.add("flash-highlight");
+
+    const head = createElement("div", "evidence-head");
+    head.append(
+      createElement("strong", "", `${eid}`),
+      createElement("span", "evidence-badges", `${item.service || "unknown"} · ${humanize(item.tool || item.source || "result")}`),
+    );
+    card.append(head);
+
+    const items = item.output?.items || [];
+    const ids = item.source_record_ids || items.map((r) => r.id ?? r.document_id).filter((id) => id != null);
+    card.append(createElement("p", "evidence-source", `原始记录 ID：${ids.join(", ") || "无"} · 状态：${item.result_status || (items.length ? "success_with_data" : "empty_success")}`));
+
+    if (!items.length) {
+      card.append(createElement("p", "evidence-empty-note", "0 条匹配记录（空结果仅代表未检索到，不代表服务健康）。"));
+    } else {
+      const preview = createElement("div", "evidence-preview-list");
+      items.slice(0, 4).forEach((rec) => {
+        const row = createElement("div", "evidence-record");
+        if (item.tool === "query_error_logs") {
+          const top = createElement("div", "evidence-record-top");
+          top.append(
+            createElement("span", `level-pill level-${String(rec.level || "info").toLowerCase()}`, rec.level || "LOG"),
+            createElement("code", "", rec.error_type || "ERROR"),
+            createElement("code", "req-chip", rec.request_id || "no-request-id"),
+          );
+          row.append(top, createElement("p", "", rec.message || ""), createElement("small", "", formatBeijing(rec.created_at)));
+        } else if (item.tool === "search_tickets") {
+          const top = createElement("div", "evidence-record-top");
+          top.append(
+            createElement("strong", "", `#${rec.id} ${rec.title || ""}`),
+            createElement("span", "req-chip", `${rec.priority || ""} · ${rec.status || ""}`),
+          );
+          row.append(top, createElement("p", "", rec.content || ""));
+          if (rec.resolution) row.append(createElement("small", "resolution-line", `处置方案：${rec.resolution}`));
+        } else if (item.tool === "search_knowledge") {
+          const top = createElement("div", "evidence-record-top");
+          top.append(
+            createElement("strong", "", rec.title || "知识文档"),
+            createElement("span", "req-chip", `${rec.category || "doc"} · score ${rec.score ?? "—"}`),
+          );
+          row.append(top, createElement("p", "", rec.excerpt || rec.content || ""));
+        } else {
+          row.append(createElement("p", "", prettyJson(rec)));
+        }
+        preview.append(row);
+      });
+      card.append(preview);
+    }
+
+    const rawDetails = createElement("details", "evidence-raw");
+    rawDetails.append(createElement("summary", "", "查看原始结构化 JSON"), createElement("pre", "", prettyJson(item)));
+    card.append(rawDetails);
+    list.append(card);
   });
   ui.contentView.append(list);
 }
@@ -648,6 +1647,7 @@ async function loadTrace(runId) {
     state.trace = trace.events || [];
     const entry = state.runs.find((item) => (item.result?.run_id || item.summary?.id) === runId);
     if (entry) entry.trace = state.trace;
+    renderPipeline();
     renderTrace();
   } catch (error) {
     state.trace = [];
@@ -667,7 +1667,9 @@ async function loadRunHistory() {
     renderRecentRuns();
     const linkedRun = new URLSearchParams(window.location.search).get("run_id");
     if (!state.result && /^[1-9]\d*$/.test(linkedRun || "")) {
-      await openHistoricRun({summary: {id: Number(linkedRun)}});
+      await openHistoricRun({ summary: { id: Number(linkedRun) } });
+    } else if (!state.result && state.runs.length > 0) {
+      await openHistoricRun(state.runs[0]);
     }
   } catch (error) {
     renderRecentRuns();
@@ -715,12 +1717,15 @@ function resultFromRunDetail(detail) {
     investigation_status: detail.investigation_status,
     tool_budget: detail.tool_budget,
     verifier: detail.verifier,
+    model_budget: detail.model_budget,
+    cross_service_links: detail.cross_service_links || [],
+    cross_service_summary: detail.cross_service_summary || null,
   };
 }
 
-const handlingLabels = {open: "待认领", in_progress: "处理中", resolved: "已处理"};
-const feedbackLabels = {unreviewed: "待人工核实", supported: "人工认为证据支持", needs_correction: "需要修正", inconclusive: "证据不足"};
-const originLabels = {synthetic: "合成案例", local_test: "本地真实测试", external: "外部数据", unspecified: "未标记来源"};
+const handlingLabels = { open: "待认领", in_progress: "处理中", resolved: "已处理" };
+const feedbackLabels = { unreviewed: "待人工核实", supported: "人工认为证据支持", needs_correction: "需要修正", inconclusive: "证据不足" };
+const originLabels = { synthetic: "合成案例", local_test: "本地真实测试", external: "外部数据", unspecified: "未标记来源" };
 
 async function loadCollaboration() {
   const runId = state.result?.run_id;
@@ -800,7 +1805,7 @@ function renderCollaboration() {
   section.append(pending);
 
   const form = createElement("form", "review-form");
-  const memberChoices = {"": "未分配"};
+  const memberChoices = { "": "未分配" };
   for (const member of data.members) memberChoices[member.id] = member.username;
   if (data.owner_user_id && !data.members.some((member) => member.id === data.owner_user_id)) {
     memberChoices[data.owner_user_id] = `原负责人 #${data.owner_user_id}（已离开团队，请重新分配）`;
@@ -836,9 +1841,13 @@ function renderCollaboration() {
     save.disabled = true;
     try {
       const updated = await requestJson(`/agent/runs/${runId}/collaboration`, {
-        method: "PATCH", body: JSON.stringify({expected_version: data.version,
-          owner_user_id: owner.value ? Number(owner.value) : null, handling_status: handling.value,
-          feedback: feedback.value, note: note.value.trim()}),
+        method: "PATCH", body: JSON.stringify({
+          expected_version: data.version,
+          owner_user_id: owner.value ? Number(owner.value) : null,
+          handling_status: handling.value,
+          feedback: feedback.value,
+          note: note.value.trim(),
+        }),
       });
       if (state.teamId !== teamId || state.result?.run_id !== runId) return;
       state.collaboration = updated;
@@ -890,7 +1899,7 @@ function renderTrace(events = state.trace) {
     empty.append(icon, createElement("strong", "", events.length ? "没有匹配的事件" : "Trace 尚未生成"));
     empty.append(createElement("p", "", events.length
       ? "切换筛选条件查看其他 Trace。"
-      : "运行 Agent 后可查看节点、工具、SQL、检索、MCP 与 LLM 事件。"));
+      : "运行 Agent 后可查看节点、分支交接、工具、SQL、检索与 LLM 事件。"));
     ui.traceList.append(empty);
     return;
   }
@@ -900,7 +1909,9 @@ function renderTrace(events = state.trace) {
 }
 
 function buildTraceEvent(event) {
-  const details = createElement("details", `trace-event ${statusClass(event.status)}`);
+  const isCross = ["cross_service_correlated", "branch_handoff_dispatched"].includes(event.event_type)
+    || String(event.input_json?.task_id || "").startsWith("handoff-");
+  const details = createElement("details", `trace-event ${statusClass(event.status)}${isCross ? " cross-event" : ""}`);
   if (["failed", "interrupted"].includes(event.status)) details.open = true;
   const summary = document.createElement("summary");
   summary.append(
@@ -944,6 +1955,10 @@ function appendFact(container, label, value) {
 function traceMatches(event, filter) {
   if (filter === "all") return true;
   if (filter === "failed") return event.status === "failed";
+  if (filter === "cross_service") {
+    return ["cross_service_correlated", "branch_handoff_dispatched"].includes(event.event_type)
+      || String(event.input_json?.task_id || "").startsWith("handoff-");
+  }
   if (filter === "tool") return event.event_type.startsWith("tool_") || event.node === "mcp_client";
   return event.event_type === filter || event.node === filter;
 }
@@ -987,15 +2002,23 @@ function renderTickets(page) {
     return;
   }
   page.items.forEach((ticket) => {
-    const row = createElement("button", "data-row");
-    row.type = "button";
-    row.append(createElement("strong", "", `#${ticket.id} ${ticket.title}`));
+    const row = createElement("details", "data-row knowledge-row");
+    const summary = document.createElement("summary");
+    summary.append(createElement("strong", "", `#${ticket.id} ${ticket.title}`));
     const meta = createElement("span", "row-meta");
     meta.append(createElement("span", "", ticket.service_name || ticket.category));
     meta.append(createElement("span", "", `${ticket.priority} · ${ticket.status}`));
-    row.append(meta);
-    row.append(createElement("span", "row-time", formatBeijing(ticket.created_at)));
-    row.addEventListener("click", () => useBusinessQuery(`ticket ${ticket.id}`));
+    summary.append(meta, createElement("span", "row-time", formatBeijing(ticket.created_at)));
+    row.append(summary);
+
+    const detail = createElement("div", "knowledge-detail");
+    detail.append(createElement("p", "", ticket.content));
+    if (ticket.resolution) detail.append(createElement("small", "", `处理结论：${ticket.resolution}`));
+    const askBtn = createElement("button", "secondary-button", "带入工作区排查");
+    askBtn.type = "button";
+    askBtn.addEventListener("click", () => useBusinessQuery(`分析工单 #${ticket.id}（${ticket.service_name || "未知服务"}）：${ticket.title}`));
+    detail.append(askBtn);
+    row.append(detail);
     ui.dataList.append(row);
   });
 }
@@ -1009,12 +2032,20 @@ function renderLogs(page) {
     return;
   }
   page.items.forEach((log) => {
-    const row = createElement("button", "data-row log-row");
-    row.type = "button";
-    row.append(createElement("strong", `level-${String(log.level).toLowerCase()}`, `${log.level} · ${log.service_name}`));
-    row.append(createElement("span", "row-message", log.message));
-    row.append(createElement("span", "row-time", `${log.request_id || "无请求 ID"} · ${formatBeijing(log.created_at)}`));
-    row.addEventListener("click", () => useBusinessQuery(`分析 ${log.service_name} 的 ${log.error_type || log.level} 日志并给出排查方案`));
+    const row = createElement("details", "data-row log-row knowledge-row");
+    const summary = document.createElement("summary");
+    summary.append(createElement("strong", `level-${String(log.level).toLowerCase()}`, `${log.level} · ${log.service_name} · ${log.error_type || "LOG"}`));
+    summary.append(createElement("span", "row-message", log.message));
+    summary.append(createElement("span", "row-time", `${log.request_id || "无请求 ID"} · ${formatBeijing(log.created_at)}`));
+    row.append(summary);
+
+    const detail = createElement("div", "knowledge-detail");
+    if (log.stack_trace) detail.append(createElement("small", "", `Stack: ${log.stack_trace}`));
+    const askBtn = createElement("button", "secondary-button", "排查此服务日志");
+    askBtn.type = "button";
+    askBtn.addEventListener("click", () => useBusinessQuery(`分析 ${log.service_name} 的 ${log.error_type || log.level} 日志（request_id=${log.request_id || "未知"}）并给出排查方案`));
+    detail.append(askBtn);
+    row.append(detail);
     ui.dataList.append(row);
   });
 }
@@ -1050,7 +2081,7 @@ async function renderServices() {
     row.type = "button";
     row.append(createElement("strong", "", service));
     row.append(createElement("span", "", `${count} 条关联记录`));
-    row.addEventListener("click", () => useBusinessQuery(`分析 service: ${service} 最近的故障，结合日志、工单和知识库给出结论`));
+    row.addEventListener("click", () => useBusinessQuery(`分析 ${service} 最近的故障，结合日志、工单和知识库给出结论`));
     ui.dataList.append(row);
   });
 }
@@ -1166,7 +2197,7 @@ function formatConfidence(value) {
 
 function statusClass(value) {
   const normalized = String(value || "").toLowerCase();
-  return ["completed", "failed", "waiting_approval", "success", "interrupted"].includes(normalized)
+  return ["completed", "failed", "waiting_approval", "success", "interrupted", "partial"].includes(normalized)
     ? normalized
     : "idle";
 }
@@ -1201,10 +2232,16 @@ document.querySelector("#copy-run-id").addEventListener("click", async () => {
   if (!state.result) return;
   try {
     await navigator.clipboard.writeText(String(state.result.run_id));
-    showToast("Run ID 已复制。" );
+    showToast("Run ID 已复制。");
   } catch {
     showToast("浏览器未允许访问剪贴板。", true);
   }
+});
+document.querySelectorAll(".auth-mode-tab").forEach((button) => {
+  button.addEventListener("click", () => setAuthMode(button.dataset.authMode));
+});
+document.querySelectorAll(".scenario-chip").forEach((button) => {
+  button.addEventListener("click", () => useBusinessQuery(button.dataset.scenario));
 });
 document.querySelectorAll(".data-tab").forEach((button) => {
   button.addEventListener("click", () => {

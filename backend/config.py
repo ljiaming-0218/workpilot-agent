@@ -27,11 +27,16 @@ class Settings(BaseSettings):
     mysql_ssl_ca: str | None = None
     ingestion_api_key: SecretStr | None = Field(default=None, min_length=16)
     p3_durable_enabled: bool = False
+    allow_guest_demo: bool = True
+    allow_self_register: bool = True
+    guest_run_limit: int = Field(default=10, ge=1, le=100)
+    auth_rate_limit_per_minute: int = Field(default=20, ge=1, le=200)
 
     llm_api_key: SecretStr | None = None
     llm_base_url: str | None = None
     llm_model: str | None = None
     llm_timeout: float = Field(default=30, ge=1, le=120)
+    llm_trust_env: bool = True
     llm_max_retries: int = Field(default=2, ge=0, le=5)
     llm_enable_thinking: bool = True
 

@@ -4,25 +4,72 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="description" content="WorkPilot Agent 执行与追踪调试台">
+  <meta name="description" content="WorkPilot Agent · 多 Agent 跨服务故障排查与证据核验调试台">
   <title>WorkPilot · Agent Trace Console</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230571f9'/%3E%3Cpath d='M7 8h4l3 14 3-10 3 10 3-14h4l-5 18h-4l-3-9-3 9h-4z' fill='white'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./styles.css">
 </head>
 <body>
   <div id="login-screen" class="login-screen">
-    <form id="login-form" class="login-card">
-      <span class="brand-mark">W</span>
-      <h1>登录 WorkPilot</h1>
-      <p>登录后查看所属团队的调查任务。</p>
-      <label for="login-username">账号</label>
-      <input id="login-username" name="username" autocomplete="username" required>
-      <label for="login-password">密码</label>
-      <input id="login-password" name="password" type="password" autocomplete="current-password" required>
-      <p id="login-error" class="login-error" role="alert"></p>
-      <button class="primary-button" id="login-submit" type="submit">登录</button>
-    </form>
+    <div class="onboarding-shell">
+      <section class="onboarding-hero" aria-label="WorkPilot 核心能力">
+        <div class="onboarding-brand">
+          <span class="brand-mark">W</span>
+          <div>
+            <span class="eyebrow">WORKPILOT AGENT PLATFORM</span>
+            <strong>多 Agent 跨服务故障排查台</strong>
+          </div>
+        </div>
+        <h1>从海量日志与工单中，还原跨服务故障因果链</h1>
+        <p class="hero-copy">
+          无需手动向管理员申请测试账号。你可以一键进入独立隔离的访客沙箱，完整体验多 Agent 并发取证、跨分支协同关联、独立核验与人工审批流。
+        </p>
+        <ul class="hero-pillars">
+          <li>
+            <strong>并发分支 + 跨服务交接</strong>
+            <span>Supervisor 自动识别共享 request_id 与上下游依赖提及，触发分支协同补查。</span>
+          </li>
+          <li>
+            <strong>独立 Verifier 证据核验</strong>
+            <span>每条结论绑定唯一 evidence_id，严格区分已支持事实、待验证假设与未支持推断。</span>
+          </li>
+          <li>
+            <strong>高风险审批与团队协作</strong>
+            <span>支持版本乐观锁交接、模拟重启审批恢复与团队级服务授权隔离。</span>
+          </li>
+        </ul>
+      </section>
+
+      <section class="login-card" aria-label="进入工作台">
+        <div class="sandbox-cta">
+          <span class="eyebrow">INSTANT SANDBOX</span>
+          <h2>立即体验独立沙箱</h2>
+          <p>自动创建专属团队、演示服务权限、Runbook 知识库与跨服务示例任务，不与其他访客冲突。</p>
+          <button class="primary-button guest-cta-button" id="guest-login" type="button">
+            <svg><use href="#icon-play"/></svg><span>一键以访客沙箱进入</span>
+          </button>
+          <p class="auth-meta-hint" id="auth-options-hint">正在检测系统模式…</p>
+        </div>
+
+        <div class="auth-divider"><span>或使用个人账号</span></div>
+
+        <div class="auth-mode-tabs" role="tablist" aria-label="认证模式">
+          <button class="auth-mode-tab active" type="button" data-auth-mode="login" role="tab" aria-selected="true">登录已有账号</button>
+          <button class="auth-mode-tab" type="button" data-auth-mode="register" role="tab" aria-selected="false">自助注册开通</button>
+        </div>
+
+        <form id="login-form" class="auth-form">
+          <label for="login-username">账号 <small id="username-hint" hidden>（3–32 位字母/数字/_/-）</small></label>
+          <input id="login-username" name="username" autocomplete="username" placeholder="例如 alice-dev" required>
+          <label for="login-password">密码 <small id="password-hint" hidden>（至少 6 位）</small></label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="输入密码" required>
+          <p id="login-error" class="login-error" role="alert"></p>
+          <button class="secondary-button auth-submit-button" id="login-submit" type="submit">登录进入控制台</button>
+        </form>
+      </section>
+    </div>
   </div>
+
   <svg class="icon-defs" aria-hidden="true">
     <symbol id="icon-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7V5Z"/></symbol>
     <symbol id="icon-data" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/></symbol>
@@ -36,6 +83,7 @@
     <symbol id="icon-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
     <symbol id="icon-alert" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 9v4M12 17h.01"/></symbol>
     <symbol id="icon-import" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6V3Z"/><path d="M14 3v5h5M12 11v6M9 14h6"/></symbol>
+    <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></symbol>
   </svg>
 
   <header class="topbar">
@@ -44,17 +92,24 @@
       <span>WorkPilot</span>
     </a>
     <span class="product-name">Agent Trace Console</span>
-    <div class="account-controls" id="account-controls" hidden>
-      <span id="account-name"></span>
-      <label class="sr-only" for="team-select">当前团队</label>
-      <select id="team-select" aria-label="当前团队"></select>
-      <button id="logout" class="secondary-button" type="button">退出</button>
+
+    <div class="topbar-right">
+      <div class="guest-pill" id="guest-pill" hidden>
+        <span id="guest-quota-text">访客沙箱</span>
+        <button id="open-upgrade" class="upgrade-link" type="button">转正保留记录</button>
+      </div>
+      <div class="account-controls" id="account-controls" hidden>
+        <span id="account-name"></span>
+        <label class="sr-only" for="team-select">当前团队</label>
+        <select id="team-select" aria-label="当前团队"></select>
+        <button id="logout" class="secondary-button" type="button">退出</button>
+      </div>
+      <div class="system-state" id="system-state" role="status">
+        <span class="status-dot"></span>
+        <span id="system-state-label">正在连接</span>
+      </div>
+      <a class="docs-link" href="/docs" target="_blank" rel="noreferrer">API Docs</a>
     </div>
-    <div class="system-state" id="system-state" role="status">
-      <span class="status-dot"></span>
-      <span id="system-state-label">正在连接</span>
-    </div>
-    <a class="docs-link" href="/docs" target="_blank" rel="noreferrer">API Docs</a>
   </header>
 
   <nav class="mobile-nav" aria-label="移动端工作区">
@@ -99,13 +154,20 @@
     <section class="workspace" data-panel="workspace">
       <form class="composer panel" id="agent-form">
         <div class="panel-heading compact">
-          <div><span class="eyebrow">AGENT WORKSPACE</span><h2>向 WorkPilot 描述任务</h2></div>
+          <div><span class="eyebrow">AGENT WORKSPACE</span><h2>向 WorkPilot 描述故障或任务</h2></div>
           <span class="keyboard-hint">Ctrl ↵</span>
         </div>
+        <div class="scenario-bar" aria-label="快速体验场景">
+          <span class="scenario-label">示例场景：</span>
+          <button type="button" class="scenario-chip" data-scenario="分析 order-service 和 inventory-service 最近的超时故障，核对日志和工单判断因果关联，给出证据引用与排查建议。">跨服务级联超时</button>
+          <button type="button" class="scenario-chip" data-scenario="分析 payment-service 最近 60 分钟大量出现 500 错误的可能原因，结合日志、工单和知识库给出结论。">高频 500 排查</button>
+          <button type="button" class="scenario-chip" data-scenario="重启 order-service 和 inventory-service">高风险审批流</button>
+          <button type="button" class="scenario-chip" data-scenario="搜索 Redis 超时排查的知识库文档">Runbook 检索</button>
+        </div>
         <label class="sr-only" for="agent-query">Agent 任务</label>
-        <textarea id="agent-query" maxlength="2000" rows="4">分析 order-service 和 inventory-service 最近的超时故障，分别给出证据和排查方向。</textarea>
+        <textarea id="agent-query" maxlength="2000" rows="3">分析 order-service 和 inventory-service 最近的超时故障，核对日志和工单判断因果关联，给出证据引用与排查建议。</textarea>
         <div class="composer-footer">
-          <span class="input-meta"><span id="query-count">0</span>/2000 · 结果将保留完整执行证据</span>
+          <span class="input-meta"><span id="query-count">0</span>/2000 · 自动触发跨服务关联分析与独立核验</span>
           <button class="primary-button" id="run-agent" type="submit">
             <svg><use href="#icon-play"/></svg><span>Run Agent</span>
           </button>
@@ -125,10 +187,12 @@
         </div>
         <dl class="run-meta">
           <div><dt>Run ID</dt><dd><span id="run-id">—</span><button class="copy-button" id="copy-run-id" type="button" aria-label="复制 Run ID"><svg><use href="#icon-copy"/></svg></button></dd></div>
-          <div><dt>Intent</dt><dd id="run-intent">—</dd></div>
+          <div><dt>Intent / Mode</dt><dd id="run-intent">—</dd></div>
           <div><dt>Routing</dt><dd id="run-routing">—</dd></div>
           <div><dt>Steps</dt><dd id="run-steps">—</dd></div>
         </dl>
+
+        <section class="pipeline-bar" id="pipeline-bar" hidden aria-label="多 Agent 执行流水线"></section>
 
         <div class="approval-panel" id="approval-panel" hidden>
           <div><strong>需要人工审批</strong><p id="approval-reason">高风险计划尚未执行任何工具。</p></div>
@@ -140,7 +204,7 @@
         </div>
 
         <div class="content-tabs" role="tablist" aria-label="运行结果">
-          <button class="content-tab active" data-content="plan" role="tab">Plan <span id="plan-count">0</span></button>
+          <button class="content-tab active" data-content="plan" role="tab">Plan &amp; 关联 <span id="plan-count">0</span></button>
           <button class="content-tab" data-content="evidence" role="tab">Evidence <span id="evidence-count">0</span></button>
           <button class="content-tab" data-content="answer" role="tab">Final Answer</button>
           <button class="content-tab" data-content="collaboration" role="tab">调查协作</button>
@@ -149,7 +213,7 @@
           <div class="empty-state">
             <svg><use href="#icon-work"/></svg>
             <strong>准备调试 Agent</strong>
-            <p>提交任务后，这里会展示计划、证据与最终回答。</p>
+            <p>点击上方示例场景或从左侧打开运行记录，即可查看分支协作、跨服务关联与证据核验。</p>
           </div>
         </div>
       </section>
@@ -163,6 +227,7 @@
           <select id="trace-filter">
             <option value="all">All Events</option>
             <option value="failed">Errors</option>
+            <option value="cross_service">Cross-Service</option>
             <option value="llm_call">LLM</option>
             <option value="tool">Tools</option>
             <option value="sql_guard">SQL Guard</option>
@@ -177,7 +242,7 @@
         <div class="trace-empty">
           <svg><use href="#icon-trace"/></svg>
           <strong>Trace 尚未生成</strong>
-          <p>运行 Agent 后可查看节点、工具、SQL、检索、MCP 与 LLM 事件。</p>
+          <p>运行 Agent 后可查看节点、分支交接、工具、SQL、检索与 LLM 事件。</p>
         </div>
       </div>
     </aside>
@@ -196,7 +261,7 @@
         <option value="knowledge">知识文档</option>
       </select>
       <label class="field-label" for="import-key">导入密钥</label>
-      <input id="import-key" type="password" minlength="16" autocomplete="off" placeholder="输入 Render 中配置的 INGESTION_API_KEY" required>
+      <input id="import-key" type="password" minlength="16" autocomplete="off" placeholder="输入服务端配置的 INGESTION_API_KEY" required>
 
       <fieldset class="import-fields" id="log-import-fields">
         <legend>故障日志内容</legend>
@@ -236,6 +301,25 @@
       <div class="dialog-actions">
         <button class="secondary-button" id="cancel-import" type="button">取消</button>
         <button class="primary-button" id="submit-import" type="submit" data-import-mode="single"><svg><use href="#icon-import"/></svg><span>添加这条数据</span></button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="import-dialog upgrade-dialog" id="upgrade-dialog">
+    <form id="upgrade-form">
+      <div class="dialog-header">
+        <div><span class="eyebrow">SAVE SANDBOX</span><h2>升级为正式账号</h2></div>
+        <button class="icon-button" id="close-upgrade" type="button" aria-label="关闭窗口">×</button>
+      </div>
+      <p class="dialog-copy">绑定用户名和密码后，当前沙箱团队中的所有运行记录、知识库与协作备注都会完整保留，并解除访客运行次数限制。</p>
+      <label class="field-label" for="upgrade-username">新用户名（3–32 位字母/数字/_/-）</label>
+      <input id="upgrade-username" minlength="3" maxlength="32" autocomplete="username" required>
+      <label class="field-label" for="upgrade-password">设置密码（至少 6 位）</label>
+      <input id="upgrade-password" type="password" minlength="6" maxlength="128" autocomplete="new-password" required>
+      <p class="import-feedback" id="upgrade-feedback" aria-live="polite"></p>
+      <div class="dialog-actions">
+        <button class="secondary-button" id="cancel-upgrade" type="button">暂不升级</button>
+        <button class="primary-button" id="submit-upgrade" type="submit">确认升级</button>
       </div>
     </form>
   </dialog>

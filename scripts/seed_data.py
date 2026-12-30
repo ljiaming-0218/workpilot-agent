@@ -350,6 +350,29 @@ LOG_GROUPS = [
         ],
         "stack_trace": "httpx.ReadTimeout: warehouse gateway did not respond",
     },
+    {
+        "service_name": "inventory-service",
+        "error_type": "UpstreamTimeout",
+        "prefix": "demo-trace-ord-inv",
+        "offsets": [9, 18],
+        "messages": [
+            "Inventory stock-lock failed with 504 from warehouse gateway after 2000 ms.",
+            "Warehouse gateway connection pool saturated while reserving SKU for order checkout.",
+        ],
+        "stack_trace": "httpx.ReadTimeout: warehouse gateway 504 during stock lock",
+    },
+    {
+        "service_name": "order-service",
+        "error_type": "DownstreamTimeout",
+        "prefix": "demo-trace-ord-inv",
+        "offsets": [9, 18],
+        "second_delta": 2,
+        "messages": [
+            "POST /api/orders timed out waiting on inventory-service stock-lock after 2200 ms.",
+            "Order creation aborted after inventory-service returned 504 upstream timeout.",
+        ],
+        "stack_trace": "httpx.ReadTimeout: upstream inventory-service reserve endpoint timed out",
+    },
 ]
 
 
@@ -413,7 +436,10 @@ def _seed_logs(
         for index, offset in enumerate(group["offsets"], start=1):
             request_id = f"{group['prefix']}-{index:03d}"
             row = session.scalars(
-                select(ErrorLog).where(ErrorLog.request_id == request_id)
+                select(ErrorLog).where(
+                    ErrorLog.request_id == request_id,
+                    ErrorLog.service_name == group["service_name"],
+                )
             ).first()
             created = row is None
             if row is None:
@@ -425,7 +451,7 @@ def _seed_logs(
             row.message = group["messages"][(index - 1) % len(group["messages"])]
             row.stack_trace = group["stack_trace"]
             row.request_id = request_id
-            row.created_at = now - timedelta(minutes=offset)
+            row.created_at = now - timedelta(minutes=offset) + timedelta(seconds=group.get("second_delta", 0))
             _record(stats, "error_logs", created)
 
 

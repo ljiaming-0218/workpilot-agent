@@ -13,6 +13,11 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from backend.agent.analyzer import IncidentAnalyzer
+from backend.agent.cross_service import (
+    correlate_services,
+    select_cross_service_handoff,
+    summarize_cross_service_links,
+)
 from backend.agent.diagnostic_agents import DiagnosticAgents
 from backend.agent.evidence_verifier import EvidenceVerifier
 from backend.agent.planner import Planner, _service_names
@@ -23,8 +28,9 @@ from backend.models.agent_run import AgentRun
 from backend.models.common import utc_now
 from backend.models.enums import AgentRunStatus, RiskLevel
 from backend.schemas.agent import (
-    AgentResult, AgentTaskResult, IncidentAnalysis, PlannerDecision, RoutingDecision,
-    ServiceInvestigation, VerifierReport,
+    AgentResult, AgentTaskResult, CrossServiceLink, DiagnosticClaim,
+    IncidentAnalysis, PlannerDecision, RoutingDecision, ServiceInvestigation,
+    VerifierReport,
 )
 from backend.services.agent_service import AgentExecutionError
 from backend.services.llm_service import LLMRequestTimeoutError
@@ -44,6 +50,8 @@ class MultiAgentOptions:
     enable_followup: bool = True
     enable_retry: bool = True
     enable_verifier: bool = True
+    enable_cross_service_handoff: bool = False
+    enable_cross_service_llm: bool = False
 
     def __post_init__(self) -> None:
         if self.max_workers not in (1, 2):
@@ -99,7 +107,9 @@ def execute_multi_agent_run(
     stop_event = Event()
     run_deadline = monotonic() + RUN_DEADLINE_SECONDS
     services = [item.service for item in planned.investigations]
-    model_budget = ToolBudget(MAX_AGENT_ATTEMPTS * len(services) + 1)
+    model_budget = ToolBudget(
+        MAX_AGENT_ATTEMPTS * len(services) + (2 if options.enable_cross_service_llm else 1)
+    )
     try:
         # Check every tool that an investigator can select before the first call.
         candidate_steps = [
@@ -184,7 +194,83 @@ def execute_multi_agent_run(
             _merge_outcome(results[index], tasks, evidence, steps, branch_events)
         # Primary branch events were already streamed and persisted by the parent.
 
-        followup = _followup_candidate(tasks, evidence, budget)
+        cross_links = correlate_services(services, evidence)
+        handoff_used = False
+        if options.enable_cross_service_handoff and len(dict.fromkeys(services)) >= 2:
+            trace.record_multi_event(
+                node="supervisor", event_type="cross_service_correlated",
+                output_json={
+                    "services": services,
+                    "links": [link.model_dump(mode="json") for link in cross_links],
+                    "summary": summarize_cross_service_links(services, cross_links),
+                },
+            )
+            handoff = select_cross_service_handoff(
+                services, tasks, evidence, cross_links,
+                budget.used, budget.limit, MAX_AGENT_ATTEMPTS,
+            )
+            if options.enable_followup and handoff is not None and monotonic() < run_deadline:
+                target_service = handoff["to_service"]
+                target_index = handoff["branch_index"]
+                handoff_tool = handoff["recommended_tool"]
+                handoff_inputs = (
+                    {"service_name": target_service, "minutes": 1_440 if handoff.get("wider_logs") else 60, "limit": 20}
+                    if handoff_tool == "query_error_logs"
+                    else {"service_name": target_service, "limit": 10}
+                    if handoff_tool == "search_tickets"
+                    else {"query": f"{target_service} {handoff['from_service']} 关联 超时 排查", "limit": 5}
+                )
+                new_risk = risk_checker.assess(
+                    routing.intent, [{"tool": handoff_tool, "inputs": handoff_inputs}], registry,
+                )
+                if new_risk.requires_approval or registry.get_tool(handoff_tool).risk_level != RiskLevel.LOW:
+                    raise MultiAgentScopeError("Cross-service handoff failed its read-only risk check.")
+                trace.record_multi_event(
+                    node="supervisor", event_type="branch_handoff_dispatched",
+                    output_json={
+                        "from_service": handoff["from_service"],
+                        "to_service": target_service,
+                        "relation_type": handoff["relation_type"],
+                        "recommended_tool": handoff_tool,
+                        "summary": handoff["summary"],
+                        "peer_evidence_ids": handoff["peer_evidence_ids"],
+                    },
+                )
+                remaining_local = max(1, MAX_AGENT_ATTEMPTS - tasks[target_index - 1].attempts_used)
+                outcome = investigate_service(
+                    session_factory, registry, run_id, target_service, target_index, budget,
+                    stop_event, followup=True, local_limit=remaining_local,
+                    run_deadline=run_deadline,
+                    retry_enabled=options.enable_retry,
+                    agents=agents, query=query, model_budget=model_budget,
+                    prior_evidence=[item for item in evidence if item["service"] == target_service],
+                    peer_handoff=handoff,
+                    initial_tool=handoff_tool,
+                )
+                branch_events = []
+                _merge_outcome(outcome, tasks, evidence, steps, branch_events)
+                _flush_branch_events(branch_events, trace)
+                cross_links = correlate_services(services, evidence)
+                handoff_ev_ids = list(dict.fromkeys([
+                    *handoff["peer_evidence_ids"],
+                    *outcome.task.evidence_ids,
+                ]))
+                cross_links.append(CrossServiceLink(
+                    link_id=f"link-{len(cross_links) + 1}",
+                    source_service=handoff["from_service"],
+                    target_service=target_service,
+                    relation_type="handoff_followup",
+                    confidence="confirmed_link" if outcome.task.evidence_ids else "suspected_link",
+                    summary=(
+                        f"Supervisor 根据 {handoff['from_service']} 分支线索向 {target_service} "
+                        f"发起协同补查（{handoff_tool}），新增 {len(outcome.task.evidence_ids)} 条交叉证据。"
+                    ),
+                    evidence_ids=handoff_ev_ids,
+                    details={"from_service": handoff["from_service"], "tool": handoff_tool},
+                ))
+                handoff_used = True
+
+        followup = None if handoff_used else _followup_candidate(tasks, evidence, budget)
         if options.enable_followup and followup is not None and monotonic() < run_deadline:
             index, service, gap = followup
             followup_step = {"tool": "query_error_logs", "inputs": {
@@ -211,11 +297,34 @@ def execute_multi_agent_run(
             branch_events = []
             _merge_outcome(outcome, tasks, evidence, steps, branch_events)
             _flush_branch_events(branch_events, trace)
+            cross_links = correlate_services(services, evidence)
+
+        cross_summary = summarize_cross_service_links(services, cross_links)
+        cross_claims: list[DiagnosticClaim] = []
+        if (
+            options.enable_cross_service_llm
+            and agents is not None
+            and len(dict.fromkeys(services)) >= 2
+        ):
+            synth_events: list[dict[str, Any]] = []
+            try:
+                causal_chain, cross_claims = agents.synthesize_cross_service(
+                    query, services, cross_links, evidence, model_budget, synth_events,
+                )
+                if causal_chain:
+                    cross_summary = causal_chain
+            except (TimeoutError, LLMRequestTimeoutError, Exception):
+                cross_claims = []
+            finally:
+                _flush_branch_events(synth_events, trace)
+
         investigations = _service_investigations(services, tasks, evidence)
         # No configured gateway keeps the explicit rule-only evidence path.
         analysis = IncidentAnalyzer(None).analyze(query, evidence, investigations).analysis
         analysis.confirmed_facts = _candidate_facts(evidence)
-        if len({item["service"] for item in evidence
+        if cross_summary and len(dict.fromkeys(services)) >= 2:
+            analysis.hypotheses = [cross_summary]
+        elif len({item["service"] for item in evidence
                 if item["tool"] == "query_error_logs" and item["output"].get("items")}) >= 2:
             analysis.hypotheses = [
                 "多个服务的错误可能相关，需核对同一请求的调用链；现有记录未证明共同根因。"
@@ -225,7 +334,10 @@ def execute_multi_agent_run(
                 if agents is not None:
                     review_events: list[dict[str, Any]] = []
                     try:
-                        verifier = agents.verify(tasks, evidence, model_budget, review_events)
+                        verifier = agents.verify(
+                            tasks, evidence, model_budget, review_events,
+                            extra_claims=cross_claims or None,
+                        )
                     finally:
                         _flush_branch_events(review_events, trace)
                 else:
@@ -264,7 +376,11 @@ def execute_multi_agent_run(
         analysis.evidence_steps = [
             item["step"] for item in evidence if item["evidence_id"] in cited_ids
         ][:5]
-        answer = _answer(tasks, analysis.summary, verifier, semantic=agents is not None, evidence=evidence)
+        answer = _answer(
+            tasks, analysis.summary, verifier,
+            semantic=agents is not None, evidence=evidence,
+            cross_links=cross_links, cross_summary=cross_summary,
+        )
         status = AgentRunStatus.COMPLETED if evidence else AgentRunStatus.FAILED
         error = None if evidence else "NO_USABLE_EVIDENCE"
         investigation_status = (
@@ -280,7 +396,9 @@ def execute_multi_agent_run(
                          "investigation_status": investigation_status,
                          "tool_budget": {"used": budget.used, "limit": budget.limit},
                          "model_budget": {"used": model_budget.used, "limit": model_budget.limit} if agents else None,
-                         "verifier": verifier.model_dump(mode="json")},
+                         "verifier": verifier.model_dump(mode="json"),
+                         "cross_service_links": [link.model_dump(mode="json") for link in cross_links],
+                         "cross_service_summary": cross_summary},
         )
         _finish(session, run_id, routing.intent, status, answer, started_ns, trace)
         return AgentResult(
@@ -299,6 +417,8 @@ def execute_multi_agent_run(
             tool_budget={"used": budget.used, "limit": budget.limit},
             verifier=verifier,
             model_budget={"used": model_budget.used, "limit": model_budget.limit} if agents else None,
+            cross_service_links=cross_links,
+            cross_service_summary=cross_summary,
         )
     except Exception as exc:
         session.rollback()
@@ -380,13 +500,22 @@ def _service_investigations(
 
 
 def _answer(tasks: list[AgentTaskResult], summary: str, verifier: VerifierReport,
-            *, semantic: bool = False, evidence: list[dict[str, Any]] | None = None) -> str:
+            *, semantic: bool = False, evidence: list[dict[str, Any]] | None = None,
+            cross_links: list[CrossServiceLink] | None = None,
+            cross_summary: str | None = None) -> str:
     lines = ["服务调查与诊断：", summary, "服务状态："]
     lines.extend(
         f"- {task.service}: {task.status}，证据 {len(task.evidence_ids)} 条"
         + (f"；失败 {', '.join(task.errors)}" if task.errors else "")
         for task in tasks
     )
+    if cross_links or cross_summary:
+        lines.append("跨服务关联分析：")
+        if cross_summary:
+            lines.append(f"- {cross_summary}")
+        for link in (cross_links or []):
+            refs = f" [证据 {', '.join(link.evidence_ids)}]" if link.evidence_ids else ""
+            lines.append(f"- {link.source_service} ↔ {link.target_service}（{link.relation_type}）：{link.summary}{refs}")
     gaps = list(dict.fromkeys(
         f"{task.service}：初始日志窗口未检索到相关记录。"
         for task in tasks if "logs_empty_in_initial_window" in task.gaps

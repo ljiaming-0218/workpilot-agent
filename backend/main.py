@@ -98,7 +98,9 @@ def create_app(settings: Settings | None = None, *, reconcile_approvals: bool = 
             app.state.planner = Planner(llm_service, max_steps=5)
             app.state.incident_analyzer = IncidentAnalyzer(llm_service)
             app.state.diagnostic_agents = (
-                DiagnosticAgents(llm_service.with_request_limits(timeout=30, max_retries=0))
+                DiagnosticAgents(llm_service.with_request_limits(
+                    timeout=runtime_settings.llm_timeout, max_retries=0,
+                ))
                 if llm_service is not None else None
             )
             app.state.risk_checker = RiskChecker()

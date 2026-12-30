@@ -30,7 +30,7 @@ from backend.services.agent_service import (
     run_agent,
 )
 from backend.services.multi_agent_service import (
-    MultiAgentScopeError, execute_multi_agent_run, prepare_multi_scope,
+    MultiAgentOptions, MultiAgentScopeError, execute_multi_agent_run, prepare_multi_scope,
 )
 from backend.services.specialist_agent_service import (
     execute_specialist_run, resume_specialist_run,
@@ -42,7 +42,9 @@ from backend.services.durable_access import (
 )
 from backend.services.durable_queue import IdempotencyConflict, add_job, digests, find_submission
 from backend.models.durable_job import DurableJobAttempt
+from backend.models.user import User
 from backend.services.auth_service import COOKIE_NAME
+from backend.services.sandbox_service import count_guest_runs_used, is_guest_username
 
 
 router = APIRouter(
@@ -80,6 +82,19 @@ def require_requested_services(session: Session, query: str, member: TeamMember)
         ServiceGrant.team_id == member.team_id, ServiceGrant.service_name.in_(services))).all())
     if services - granted:
         raise HTTPException(status_code=403, detail='团队没有所请求服务的调查权限')
+
+
+def enforce_guest_run_quota(session: Session, request: Request, member: TeamMember) -> None:
+    user = session.get(User, member.user_id)
+    if user is None or not is_guest_username(user.username):
+        return
+    settings = getattr(request.app.state, "settings", None)
+    limit = int(getattr(settings, "guest_run_limit", 10))
+    if count_guest_runs_used(session, user.id) >= limit:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"访客沙箱实时运行次数已达上限（{limit} 次），可绑定为正式账号或查看已有示例运行。",
+        )
 
 
 @router.get("/runs", response_model=SuccessResponse[Page[AgentRunSummary]])
@@ -143,6 +158,7 @@ def create_agent_run(
     ] = None,
 ) -> SuccessResponse[AgentResult]:
     require_requested_services(session, payload.query, member)
+    enforce_guest_run_quota(session, request, member)
     if comparison_mode == "single":
         # Historical offline A/B runner only; never selected by the product UI.
         return SuccessResponse(data=run_agent(
@@ -169,6 +185,10 @@ def create_agent_run(
         session, request.app.state.tool_registry, request.app.state.risk_checker,
         run_id, request_id, payload.query, routing, planned,
         session_factory=request.app.state.session_factory,
+        options=MultiAgentOptions(
+            enable_cross_service_handoff=True,
+            enable_cross_service_llm=True,
+        ),
         agents=getattr(request.app.state, "diagnostic_agents", None),
     ))
 
@@ -203,6 +223,7 @@ def create_async_agent_run(
         job = existing()
         if job is None:
             require_requested_services(session, payload.query, member)
+            enforce_guest_run_quota(session, request, member)
             try:
                 prepare_multi_scope(payload.query, request.app.state.intent_router, request.app.state.planner)
                 retry_safe = True
@@ -223,6 +244,7 @@ def create_async_agent_run(
         return SuccessResponse(data=AgentRunAccepted(run_id=root.id, request_id=root.request_id,
                                queue_status=job.status, events_url=f"/agent/runs/{root.id}/events"))
     require_requested_services(session, payload.query, member)
+    enforce_guest_run_quota(session, request, member)
     routing = planned = None
     execution_mode = "multi"
     try:

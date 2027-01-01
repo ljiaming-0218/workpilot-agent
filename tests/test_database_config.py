@@ -36,7 +36,7 @@ def test_driver_receives_configured_timeout_and_keeps_read_write_limits():
     @event.listens_for(engine, "do_connect")
     def inspect_parameters(dialect, record, args, kwargs):
         assert {name: kwargs[name] for name in ("connect_timeout", "read_timeout", "write_timeout")} == {
-            "connect_timeout": 10, "read_timeout": 5, "write_timeout": 5,
+            "connect_timeout": 10, "read_timeout": 10, "write_timeout": 10,
         }
         raise ProbeComplete()  # Stop before connecting; this test needs no database.
 

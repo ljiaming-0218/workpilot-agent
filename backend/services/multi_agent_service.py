@@ -107,6 +107,7 @@ def execute_multi_agent_run(
     stop_event = Event()
     run_deadline = monotonic() + RUN_DEADLINE_SECONDS
     services = [item.service for item in planned.investigations]
+    service_log_params = _planned_log_params(planned, services)
     model_budget = ToolBudget(
         MAX_AGENT_ATTEMPTS * len(services) + (2 if options.enable_cross_service_llm else 1)
     )
@@ -116,7 +117,7 @@ def execute_multi_agent_run(
             {"tool": tool, "inputs": inputs}
             for service in services
             for tool, inputs in (
-                ("query_error_logs", {"service_name": service, "minutes": 60, "limit": 20}),
+                ("query_error_logs", {"service_name": service, "minutes": 60, "limit": 20, **service_log_params.get(service, {})}),
                 ("search_tickets", {"service_name": service, "limit": 10}),
                 ("search_knowledge", {"query": f"{service} 故障排查", "limit": 5}),
             )
@@ -166,6 +167,7 @@ def execute_multi_agent_run(
                     retry_enabled=options.enable_retry,
                     agents=agents, query=query, model_budget=model_budget,
                     event_sink=progress_events.put,
+                    log_params=service_log_params.get(service),
                 ): index
                 for index, service in enumerate(services, start=1)
             }
@@ -213,8 +215,15 @@ def execute_multi_agent_run(
                 target_service = handoff["to_service"]
                 target_index = handoff["branch_index"]
                 handoff_tool = handoff["recommended_tool"]
+                target_params = service_log_params.get(target_service, {})
+                target_base_minutes = int(target_params.get("minutes") or 60)
                 handoff_inputs = (
-                    {"service_name": target_service, "minutes": 1_440 if handoff.get("wider_logs") else 60, "limit": 20}
+                    {
+                        "service_name": target_service,
+                        **target_params,
+                        "minutes": max(1_440, target_base_minutes) if handoff.get("wider_logs") else target_base_minutes,
+                        "limit": int(target_params.get("limit") or 20),
+                    }
                     if handoff_tool == "query_error_logs"
                     else {"service_name": target_service, "limit": 10}
                     if handoff_tool == "search_tickets"
@@ -246,6 +255,7 @@ def execute_multi_agent_run(
                     prior_evidence=[item for item in evidence if item["service"] == target_service],
                     peer_handoff=handoff,
                     initial_tool=handoff_tool,
+                    log_params=target_params,
                 )
                 branch_events = []
                 _merge_outcome(outcome, tasks, evidence, steps, branch_events)
@@ -266,15 +276,20 @@ def execute_multi_agent_run(
                         f"发起协同补查（{handoff_tool}），新增 {len(outcome.task.evidence_ids)} 条交叉证据。"
                     ),
                     evidence_ids=handoff_ev_ids,
-                    details={"from_service": handoff["from_service"], "tool": handoff_tool},
+                    details={"from_service": handoff["from_service"], "tool": handoff_tool, "directed": True},
                 ))
                 handoff_used = True
 
-        followup = None if handoff_used else _followup_candidate(tasks, evidence, budget)
+        followup = None if handoff_used else _followup_candidate(tasks, evidence, budget, service_log_params)
         if options.enable_followup and followup is not None and monotonic() < run_deadline:
             index, service, gap = followup
+            followup_params = service_log_params.get(service, {})
+            followup_base_minutes = int(followup_params.get("minutes") or 60)
             followup_step = {"tool": "query_error_logs", "inputs": {
-                "service_name": service, "minutes": 1_440, "limit": 20,
+                "service_name": service,
+                **followup_params,
+                "minutes": max(1_440, followup_base_minutes),
+                "limit": int(followup_params.get("limit") or 20),
             }}
             new_risk = risk_checker.assess(routing.intent, [followup_step], registry)
             if new_risk.requires_approval or registry.get_tool("query_error_logs").risk_level != RiskLevel.LOW:
@@ -293,13 +308,16 @@ def execute_multi_agent_run(
                 retry_enabled=options.enable_retry,
                 agents=agents, query=query, model_budget=model_budget,
                 prior_evidence=[item for item in evidence if item["service"] == service],
+                log_params=followup_params,
             )
             branch_events = []
             _merge_outcome(outcome, tasks, evidence, steps, branch_events)
             _flush_branch_events(branch_events, trace)
             cross_links = correlate_services(services, evidence)
 
-        cross_summary = summarize_cross_service_links(services, cross_links)
+        deterministic_cross_summary = summarize_cross_service_links(services, cross_links)
+        cross_summary = deterministic_cross_summary
+        llm_causal_chain: str | None = None
         cross_claims: list[DiagnosticClaim] = []
         if (
             options.enable_cross_service_llm
@@ -312,7 +330,7 @@ def execute_multi_agent_run(
                     query, services, cross_links, evidence, model_budget, synth_events,
                 )
                 if causal_chain:
-                    cross_summary = causal_chain
+                    llm_causal_chain = causal_chain
             except (TimeoutError, LLMRequestTimeoutError, Exception):
                 cross_claims = []
             finally:
@@ -354,6 +372,21 @@ def execute_multi_agent_run(
             output_json=verifier.model_dump(mode="json"),
             error=verifier.error,
         )
+        cross_claim_ids = {claim.claim_id for claim in cross_claims}
+        verified_cross = [claim for claim in verifier.claims if claim.claim_id in cross_claim_ids]
+        supported_cross = [claim for claim in verified_cross if claim.support == "supported"]
+        any_supported = any(claim.support == "supported" for claim in verifier.claims)
+        if verifier.status == "completed" and llm_causal_chain and supported_cross and any_supported:
+            cross_summary = llm_causal_chain
+        else:
+            cross_summary = deterministic_cross_summary
+            if llm_causal_chain:
+                suffix = (
+                    "（跨服务模型因果研判未完成独立核验，已隐藏未核验推断，仅保留确定性关联线索。）"
+                    if verifier.status != "completed"
+                    else "（跨服务模型因果研判未通过独立核验，已拦截未支持推断，仅保留确定性关联线索。）"
+                )
+                cross_summary = f"{cross_summary}{suffix}" if cross_summary else suffix
         supported = [
             claim for claim in verifier.claims if claim.support == "supported"
         ] if verifier.status == "completed" else []
@@ -454,19 +487,50 @@ def _flush_branch_events(
         })
 
 
+def _planned_log_params(
+    planned: PlannerDecision, services: list[str],
+) -> dict[str, dict[str, Any]]:
+    allowed_keys = ("minutes", "request_id", "error_type", "limit")
+    service_set = set(services)
+    result: dict[str, dict[str, Any]] = {}
+    for step in planned.steps:
+        if step.tool != "query_error_logs":
+            continue
+        svc = step.inputs.get("service_name")
+        if svc not in service_set or svc in result:
+            continue
+        result[svc] = {
+            key: step.inputs[key]
+            for key in allowed_keys
+            if step.inputs.get(key) is not None
+        }
+    return result
+
+
 def _followup_candidate(
     tasks: list[AgentTaskResult],
     evidence: list[dict[str, Any]],
     budget: ToolBudget,
+    service_log_params: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[int, str, str] | None:
     if budget.used >= budget.limit:
         return None
+    params_map = service_log_params or {}
     for index, task in enumerate(tasks, start=1):
         if task.attempts_used >= MAX_AGENT_ATTEMPTS:
             continue
         if "logs_empty_in_initial_window" not in task.gaps:
             continue
-        inputs = {"service_name": task.service, "minutes": 1_440, "limit": 20}
+        params = params_map.get(task.service, {})
+        base_minutes = int(params.get("minutes") or 60)
+        if base_minutes >= 1_440:
+            continue
+        inputs = {
+            "service_name": task.service,
+            **params,
+            "minutes": max(1_440, base_minutes),
+            "limit": int(params.get("limit") or 20),
+        }
         if any(item["tool"] == "query_error_logs" and item["inputs"] == inputs
                for item in task.decisions):
             continue

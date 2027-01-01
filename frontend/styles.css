@@ -2368,6 +2368,12 @@ button.recent-run {
   width: 100%;
   height: auto;
   overflow: visible;
+  stroke: none;
+  stroke-width: 0;
+  fill: none;
+}
+.causal-graph-svg text {
+  stroke: none;
 }
 .graph-node {
   cursor: pointer;
@@ -2388,18 +2394,19 @@ button.recent-run {
 }
 .graph-node.failed .graph-node-box { stroke: rgb(255 117 111 / 70%); }
 .graph-node.partial .graph-node-box { stroke: rgb(244 189 98 / 70%); }
+.graph-node-dot { stroke: none; }
 .graph-node-dot.completed { fill: var(--success); }
 .graph-node-dot.partial { fill: var(--warning); }
 .graph-node-dot.failed { fill: var(--danger); }
 .graph-node-title {
   fill: #eef5ff;
-  font-size: 12px;
-  font-weight: 700;
+  font-size: 13px;
+  font-weight: 600;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 .graph-node-sub {
   fill: #8fa7c1;
-  font-size: 10px;
+  font-size: 11px;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 .graph-edge {
@@ -2448,8 +2455,9 @@ button.recent-run {
 }
 .graph-edge-label {
   fill: #d8ebff;
-  font-size: 9.5px;
-  font-weight: 600;
+  font-size: 11px;
+  font-weight: 500;
+  font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 .causal-graph-legend {
   display: flex;

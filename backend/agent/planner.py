@@ -32,6 +32,10 @@ BARE_SERVICE_NAME_PATTERN = re.compile(
     re.IGNORECASE,
 )
 ERROR_TYPE_PATTERN = re.compile(r"\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b")
+REQUEST_ID_PATTERN = re.compile(
+    r"(?:request[_\s-]?id|请求\s*id)\s*[:=：]?\s*([a-z0-9][a-z0-9._:-]{1,63})",
+    re.IGNORECASE,
+)
 TIME_WINDOW_PATTERN = re.compile(
     r"(?:最近|近)\s*(\d+)\s*(分钟|小时|天)",
 )
@@ -114,12 +118,15 @@ def _incident_evidence_steps(query: str) -> list[PlanStep]:
     service_name = match.group(1)
     log_inputs: dict[str, object] = {
         "service_name": service_name,
-        "minutes": _log_window_minutes(query),
+        "minutes": _explicit_log_window_minutes(query) or 60,
         "limit": 20,
     }
     error_type = ERROR_TYPE_PATTERN.search(query)
     if error_type is not None:
         log_inputs["error_type"] = error_type.group(1)
+    request_id = _request_id(query)
+    if request_id is not None:
+        log_inputs["request_id"] = request_id
     return [
         PlanStep(
             tool="query_error_logs",
@@ -164,17 +171,21 @@ def _multi_service_steps(
     max_steps: int,
 ) -> list[PlanStep]:
     """Spend the bounded budget on service coverage before supporting context."""
-    steps = [
-        PlanStep(
-            tool="query_error_logs",
-            inputs={
-                "service_name": service,
-                "minutes": _log_window_minutes(query),
-                "limit": 20,
-            },
-        )
-        for service in services
-    ]
+    minutes = _explicit_log_window_minutes(query) or 60
+    request_id = _request_id(query)
+    error_type = ERROR_TYPE_PATTERN.search(query)
+    steps = []
+    for service in services:
+        log_inputs: dict[str, object] = {
+            "service_name": service,
+            "minutes": minutes,
+            "limit": 20,
+        }
+        if request_id is not None:
+            log_inputs["request_id"] = request_id
+        if error_type is not None:
+            log_inputs["error_type"] = error_type.group(1)
+        steps.append(PlanStep(tool="query_error_logs", inputs=log_inputs))
     primary = services[0]
     supporting = [
         PlanStep(
@@ -189,10 +200,20 @@ def _multi_service_steps(
     return [*steps, *supporting][:max_steps]
 
 
-def _log_window_minutes(query: str) -> int:
+def _request_id(query: str) -> str | None:
+    match = REQUEST_ID_PATTERN.search(query)
+    return match.group(1) if match is not None else None
+
+
+def _explicit_log_window_minutes(query: str) -> int | None:
     match = TIME_WINDOW_PATTERN.search(query)
     if match is None:
-        return 60 if "最近" in query else 10_080
+        return 60 if "最近" in query else None
     amount = int(match.group(1))
     multiplier = {"分钟": 1, "小时": 60, "天": 1_440}[match.group(2)]
     return max(1, min(amount * multiplier, 10_080))
+
+
+def _log_window_minutes(query: str) -> int:
+    explicit = _explicit_log_window_minutes(query)
+    return explicit if explicit is not None else 10_080

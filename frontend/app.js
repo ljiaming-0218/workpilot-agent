@@ -921,8 +921,20 @@ function buildCrossServiceGraph(crossLinks, tasks, onSelectFilter) {
     return el;
   };
 
+  const pairTotals = new Map();
+  crossLinks.forEach((link) => {
+    if (!link.source_service || !link.target_service || link.source_service === link.target_service) return;
+    const pairKey = [link.source_service, link.target_service].sort().join("::");
+    pairTotals.set(pairKey, (pairTotals.get(pairKey) || 0) + 1);
+  });
+  const maxPairTotal = Math.max(1, ...pairTotals.values());
+
   const width = 720;
-  const height = nodes.length === 2 ? 176 : nodes.length === 3 ? 236 : 250;
+  const height = nodes.length === 2
+    ? Math.max(204, 108 + maxPairTotal * 44)
+    : nodes.length === 3
+      ? Math.max(256, 176 + maxPairTotal * 32)
+      : 268;
   const nodeW = 178;
   const nodeH = 56;
   const positions = new Map();
@@ -983,26 +995,39 @@ function buildCrossServiceGraph(crossLinks, tasks, onSelectFilter) {
     const b = positions.get(link.target_service);
     if (!a || !b || link.source_service === link.target_service) return;
 
-    const pairKey = [link.source_service, link.target_service].sort().join("::");
+    const [canonFrom, canonTo] = [link.source_service, link.target_service].sort();
+    const pairKey = `${canonFrom}::${canonTo}`;
     const seen = pairCounts.get(pairKey) || 0;
     pairCounts.set(pairKey, seen + 1);
+    const total = pairTotals.get(pairKey) || 1;
 
     const dx = b.x - a.x;
     const dy = b.y - a.y;
     const dist = Math.hypot(dx, dy) || 1;
     const ux = dx / dist;
     const uy = dy / dist;
+
+    const ca = positions.get(canonFrom);
+    const cb = positions.get(canonTo);
+    const cdx = cb.x - ca.x;
+    const cdy = cb.y - ca.y;
+    const cdist = Math.hypot(cdx, cdy) || 1;
+    const nx = -cdy / cdist;
+    const ny = cdx / cdist;
+
+    const laneStep = total >= 3 ? 84 : 72;
+    const offset = (seen - (total - 1) / 2) * laneStep;
+    const anchorShift = Math.max(-18, Math.min(18, offset * 0.22));
+
     const padStart = Math.abs(ux) > 0.65 ? nodeW / 2 + 6 : nodeH / 2 + 8;
     const padEnd = padStart + 6;
-    const sx = a.x + ux * padStart;
-    const sy = a.y + uy * padStart;
-    const ex = b.x - ux * padEnd;
-    const ey = b.y - uy * padEnd;
+    const sx = a.x + ux * padStart + nx * anchorShift;
+    const sy = a.y + uy * padStart + ny * anchorShift;
+    const ex = b.x - ux * padEnd + nx * anchorShift;
+    const ey = b.y - uy * padEnd + ny * anchorShift;
 
-    const curveSign = seen % 2 === 0 ? -1 : 1;
-    const curveMag = 28 + Math.floor(seen / 2) * 26;
-    const mx = (sx + ex) / 2 - uy * curveMag * curveSign;
-    const my = (sy + ey) / 2 + ux * curveMag * curveSign;
+    const mx = (sx + ex) / 2 + nx * offset;
+    const my = (sy + ey) / 2 + ny * offset;
 
     const isHandoff = link.relation_type === "handoff_followup";
     const styleKind = isHandoff
@@ -1025,33 +1050,45 @@ function buildCrossServiceGraph(crossLinks, tasks, onSelectFilter) {
       class: "graph-edge-hit",
       d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
     }));
-    edgeGroup.append(svgEl("path", {
+    const directed = isDirectedLink(link);
+    const edgePathAttrs = {
       class: "graph-edge-path",
       d: `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`,
-      "marker-end": `url(#arrow-${styleKind})`,
-    }));
+    };
+    if (directed) edgePathAttrs["marker-end"] = `url(#arrow-${styleKind})`;
+    edgeGroup.append(svgEl("path", edgePathAttrs));
+    if (!directed) {
+      const dotColor = styleKind === "confirmed" ? "#42d99b" : "#f4bd62";
+      edgeGroup.append(svgEl("circle", { cx: sx.toFixed(1), cy: sy.toFixed(1), r: 3.2, fill: dotColor }));
+      edgeGroup.append(svgEl("circle", { cx: ex.toFixed(1), cy: ey.toFixed(1), r: 3.2, fill: dotColor }));
+    }
 
     const lx = (sx + 2 * mx + ex) / 4;
     const ly = (sy + 2 * my + ey) / 4;
     const labelText = relationLabels[link.relation_type] || link.relation_type;
-    const pillW = Math.max(76, labelText.length * 10 + 18);
+    const cjkCount = (labelText.match(/[\u4e00-\u9fff]/g) || []).length;
+    const asciiCount = labelText.length - cjkCount;
+    const textWidth = cjkCount * 12 + asciiCount * 7.2;
+    const pillW = Math.max(88, Math.round(textWidth + 24));
     edgeGroup.append(svgEl("rect", {
       class: "graph-edge-pill",
       x: (lx - pillW / 2).toFixed(1),
-      y: (ly - 10).toFixed(1),
+      y: (ly - 12).toFixed(1),
       width: pillW,
-      height: 20,
-      rx: 10,
+      height: 24,
+      rx: 12,
     }));
     edgeGroup.append(svgEl("text", {
       class: "graph-edge-label",
       x: lx.toFixed(1),
-      y: (ly + 3.5).toFixed(1),
+      y: ly.toFixed(1),
       "text-anchor": "middle",
+      "dominant-baseline": "central",
     }, labelText));
 
     const toggleEdge = () => {
-      const next = isSelected ? null : { type: "edge", index: idx, label: `${link.source_service} → ${link.target_service}` };
+      const sep = isDirectedLink(link) ? "→" : "↔";
+      const next = isSelected ? null : { type: "edge", index: idx, label: `${link.source_service} ${sep} ${link.target_service}` };
       onSelectFilter(next);
     };
     edgeGroup.addEventListener("click", toggleEdge);
@@ -1119,10 +1156,10 @@ function buildCrossServiceGraph(crossLinks, tasks, onSelectFilter) {
 
   const legend = createElement("div", "causal-graph-legend");
   legend.append(
-    createElement("span", "legend-item confirmed", "实线 · 共享 request_id"),
-    createElement("span", "legend-item suspected", "虚线 · 上下游依赖"),
-    createElement("span", "legend-item temporal", "点线 · 时间共现"),
-    createElement("span", "legend-item handoff", "蓝线 · Handoff 补查"),
+    createElement("span", "legend-item confirmed", "无向实线 · 共享 request_id"),
+    createElement("span", "legend-item suspected", "有向虚线 · 显式依赖提及"),
+    createElement("span", "legend-item temporal", "无向点线 · 时间共现"),
+    createElement("span", "legend-item handoff", "有向蓝线 · Handoff 协同补查"),
   );
   if (state.selectedCrossFilter) {
     const clearBtn = createElement("button", "graph-clear-btn", `已筛选：${state.selectedCrossFilter.label} ×`);
@@ -1132,6 +1169,11 @@ function buildCrossServiceGraph(crossLinks, tasks, onSelectFilter) {
   }
   wrap.append(legend);
   return wrap;
+}
+
+function isDirectedLink(link) {
+  if (typeof link?.details?.directed === "boolean") return link.details.directed;
+  return ["dependency_mention", "handoff_followup"].includes(link?.relation_type);
 }
 
 function summarizeAnswerPreview(rawText) {
@@ -1222,7 +1264,7 @@ function renderPlan(
         const card = createElement("article", `cross-link-item ${link.confidence || ""}${filter ? " highlighted" : ""}`);
         const top = createElement("div", "cross-link-top");
         top.append(
-          createElement("span", "cross-route", `${link.source_service} ──▶ ${link.target_service}`),
+          createElement("span", "cross-route", `${link.source_service} ${isDirectedLink(link) ? "──▶" : "↔"} ${link.target_service}`),
           createElement("span", `badge-tag ${link.confidence || ""}`, `${relationLabels[link.relation_type] || link.relation_type} · ${confidenceLabels[link.confidence] || link.confidence}`),
         );
         card.append(top, createElement("p", "cross-link-body", link.summary));
@@ -1374,11 +1416,20 @@ function buildMarkdownReport(result, rawAnswer) {
     `- **导出时间**：${formatBeijing(new Date().toISOString())}`,
     "",
   ];
+  const verifier = result?.verifier;
+  if (verifier && (
+    verifier.status !== "completed"
+    || !verifier.claims?.length
+    || verifier.claims.every((c) => c.support === "unsupported")
+  )) {
+    lines.push("> 注意：本次独立证据核验未完成或未通过，未输出未核验的模型因果推断，请以原始证据为准。", "");
+  }
   if (result?.cross_service_summary || (result?.cross_service_links || []).length) {
     lines.push("## 跨服务关联摘要", "");
     if (result.cross_service_summary) lines.push(result.cross_service_summary, "");
     (result.cross_service_links || []).forEach((link) => {
-      lines.push(`- **${link.source_service} → ${link.target_service}** (${relationLabels[link.relation_type] || link.relation_type} · ${confidenceLabels[link.confidence] || link.confidence})：${link.summary} [${(link.evidence_ids || []).join(", ")}]`);
+      const sep = isDirectedLink(link) ? "→" : "↔";
+      lines.push(`- **${link.source_service} ${sep} ${link.target_service}** (${relationLabels[link.relation_type] || link.relation_type} · ${confidenceLabels[link.confidence] || link.confidence})：${link.summary} [${(link.evidence_ids || []).join(", ")}]`);
     });
     lines.push("");
   }

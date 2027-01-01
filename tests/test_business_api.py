@@ -2,6 +2,7 @@
 
 import os
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
@@ -16,12 +17,25 @@ from backend.database import Base, build_engine
 from backend.main import create_app
 from backend.models import ErrorLog, Ticket
 from backend.models.enums import LogLevel, TicketCategory, TicketPriority, TicketStatus
+from backend.services.access_service import current_team
 
 
 @pytest.fixture
-def mock_api():
+def mock_api(monkeypatch):
+    monkeypatch.setattr("backend.main.WorkPilotMCPClient.connect", lambda self: None)
+    monkeypatch.setattr("backend.main.WorkPilotMCPClient.close", lambda self: None)
+    monkeypatch.setattr(
+        "backend.routers.ticket_router.granted_services",
+        lambda *_args, **_kwargs: ["order-service", "payment-service", None],
+    )
+    monkeypatch.setattr(
+        "backend.routers.log_router.granted_services",
+        lambda *_args, **_kwargs: ["order-service", "payment-service", None],
+    )
     settings = Settings(_env_file=None, mysql_user="unit_test", mysql_password="unused")
-    with TestClient(create_app(settings)) as client:
+    app = create_app(settings, reconcile_approvals=False, verify_schema=False)
+    app.dependency_overrides[current_team] = lambda: SimpleNamespace(team_id=1, user_id=1, role="admin")
+    with TestClient(app) as client:
         session = MagicMock(spec=Session)
         client.app.state.session_factory = Mock(return_value=session)
         yield client, session

@@ -91,47 +91,62 @@ def correlate_services(
             entries,
             key=lambda e: (e["timestamp"] is None, e["timestamp"] or datetime.max.replace(tzinfo=timezone.utc)),
         )
-        first, last = ordered[0], ordered[-1]
-        if first["service"] == last["service"]:
-            # Ensure distinct endpoints if multiple records exist for the first service.
-            other = next((e for e in ordered if e["service"] != first["service"]), last)
-            source_entry, target_entry = first, other
-        else:
-            source_entry, target_entry = first, last
-        ev_ids = list(dict.fromkeys(e["evidence_id"] for e in ordered))
-        delta_text = ""
-        delta_seconds = None
-        if source_entry["timestamp"] and target_entry["timestamp"]:
-            delta_seconds = (target_entry["timestamp"] - source_entry["timestamp"]).total_seconds()
-            delta_text = f"，日志时间差 {_format_delta(delta_seconds)}"
-        key = ("shared_request_id", source_entry["service"], target_entry["service"], request_id)
-        if key not in seen_keys:
-            seen_keys.add(key)
-            links.append(CrossServiceLink(
-                link_id=f"link-{len(links) + 1}",
-                source_service=source_entry["service"],
-                target_service=target_entry["service"],
-                relation_type="shared_request_id",
-                confidence="confirmed_link",
-                summary=(
-                    f"共享请求链路 request_id={request_id}：{source_entry['service']} "
-                    f"与 {target_service_label(target_entry)} 均出现关联错误{delta_text}。"
-                ),
-                evidence_ids=ev_ids,
-                details={
-                    "request_id": request_id,
-                    "delta_seconds": delta_seconds,
-                    "records": [
-                        {
-                            "service": e["service"],
-                            "record_id": e["record_id"],
-                            "error_type": e["error_type"],
-                            "created_at": e["raw_ts"],
-                        }
-                        for e in ordered[:6]
-                    ],
-                },
-            ))
+        earliest_by_service: dict[str, dict[str, Any]] = {}
+        for entry in ordered:
+            earliest_by_service.setdefault(entry["service"], entry)
+        service_order = {name: idx for idx, name in enumerate(unique_services)}
+        ordered_services = sorted(
+            earliest_by_service.values(),
+            key=lambda e: (
+                e["timestamp"] is None,
+                e["timestamp"] or datetime.max.replace(tzinfo=timezone.utc),
+                service_order.get(e["service"], len(service_order)),
+            ),
+        )
+        involved_services = [e["service"] for e in ordered_services]
+        for i in range(len(ordered_services)):
+            ea = ordered_services[i]
+            for j in range(i + 1, len(ordered_services)):
+                eb = ordered_services[j]
+                pair_entries = [e for e in ordered if e["service"] in {ea["service"], eb["service"]}]
+                ev_ids = list(dict.fromkeys(e["evidence_id"] for e in pair_entries))
+                delta_text = ""
+                delta_seconds = None
+                if ea["timestamp"] and eb["timestamp"]:
+                    delta_seconds = (eb["timestamp"] - ea["timestamp"]).total_seconds()
+                    delta_text = f"，日志时间差 {_format_delta(delta_seconds)}"
+                key = ("shared_request_id", ea["service"], eb["service"], request_id)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                links.append(CrossServiceLink(
+                    link_id=f"link-{len(links) + 1}",
+                    source_service=ea["service"],
+                    target_service=eb["service"],
+                    relation_type="shared_request_id",
+                    confidence="confirmed_link",
+                    summary=(
+                        f"共享请求链路 request_id={request_id}：{ea['service']} "
+                        f"与 {target_service_label(eb)} 均出现关联错误{delta_text}"
+                        "（日志先后不直接等同调用方向）。"
+                    ),
+                    evidence_ids=ev_ids,
+                    details={
+                        "request_id": request_id,
+                        "delta_seconds": delta_seconds,
+                        "directed": False,
+                        "involved_services": involved_services,
+                        "records": [
+                            {
+                                "service": e["service"],
+                                "record_id": e["record_id"],
+                                "error_type": e["error_type"],
+                                "created_at": e["raw_ts"],
+                            }
+                            for e in pair_entries[:6]
+                        ],
+                    },
+                ))
 
     # 2. Explicit service dependency mentions in logs, tickets, or knowledge docs.
     service_evidence_map: dict[str, list[str]] = defaultdict(list)
@@ -182,7 +197,7 @@ def correlate_services(
                         + ("，存在上下游调用/等待线索。" if has_hint else "。")
                     ),
                     evidence_ids=ev_ids,
-                    details={"tool": tool, "record_id": item.get("id", item.get("document_id"))},
+                    details={"tool": tool, "record_id": item.get("id", item.get("document_id")), "directed": True},
                 ))
 
     # 3. Temporal overlap across error logs when not already linked by shared_request_id.
@@ -222,7 +237,7 @@ def correlate_services(
                         "（时间窗口重合，仍需结合 request_id 或调用链核实因果）。"
                     ),
                     evidence_ids=ev_ids,
-                    details={"min_delta_seconds": round(delta, 3)},
+                    details={"min_delta_seconds": round(delta, 3), "directed": False},
                 ))
 
     return links

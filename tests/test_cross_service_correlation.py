@@ -19,6 +19,7 @@ from backend.schemas.agent import (
     SemanticReview,
 )
 from backend.services import multi_agent_service as multi
+from backend.services.llm_service import LLMRequestTimeoutError
 from backend.services.multi_agent_service import MultiAgentOptions
 from backend.tools import create_default_registry
 from backend.utils.trace_context import emit_llm_trace
@@ -230,3 +231,248 @@ def test_cross_service_handoff_and_synthesis_pipeline(monkeypatch):
     assert "跨服务关联分析：" in result.final_answer
     assert "级联超时" in result.final_answer
     assert any(c.claim_id.startswith("supervisor:cross-service:") for c in result.verifier.claims)
+
+
+def _mock_factory():
+    session = MagicMock(spec=Session)
+    session.__enter__.return_value = session
+    session.get.return_value = SimpleNamespace(
+        team_id=1, creator_user_id=1, service_scope_recorded=True,
+    )
+    session.scalar.return_value = SimpleNamespace(team_id=1, user_id=1)
+    session.scalars.side_effect = lambda *_args: ["order-service", "inventory-service"]
+    return session
+
+
+def test_planner_minutes_and_request_id_passed_to_multi_agent_tools(monkeypatch):
+    class Trace:
+        def __init__(self, *args):
+            pass
+
+        def record_multi_event(self, **event):
+            pass
+
+        def persist(self, session):
+            pass
+
+    class RecordingClient:
+        def __init__(self):
+            self.log_calls = []
+
+        def call_tool(self, name, arguments):
+            if name == "query_error_logs":
+                self.log_calls.append(dict(arguments))
+                return {"items": [{
+                    "id": len(self.log_calls),
+                    "service_name": arguments["service_name"],
+                    "level": "ERROR",
+                    "error_type": "TimeoutError",
+                    "message": "timeout on req-99",
+                    "stack_trace": None,
+                    "request_id": arguments.get("request_id"),
+                    "created_at": "2026-12-11T10:00:00Z",
+                }], "total": 1}
+            return {"items": [], "total": 0}
+
+    monkeypatch.setattr(multi, "TraceRecorder", Trace)
+    parent = MagicMock(spec=Session)
+    parent.get.return_value = SimpleNamespace()
+    query = "分析 order-service 和 inventory-service 最近5分钟的超时故障，request_id=req-99"
+    routing, planned = multi.prepare_multi_scope(query, IntentRouter(None), Planner(None))
+
+    planner_log_steps = [step for step in planned.steps if step.tool == "query_error_logs"]
+    assert [(s.inputs["service_name"], s.inputs["minutes"], s.inputs["request_id"]) for s in planner_log_steps] == [
+        ("order-service", 5, "req-99"),
+        ("inventory-service", 5, "req-99"),
+    ]
+
+    client = RecordingClient()
+    multi.execute_multi_agent_run(
+        parent,
+        create_default_registry(mcp_client=client),
+        RiskChecker(),
+        88,
+        "req-88",
+        query,
+        routing,
+        planned,
+        session_factory=_mock_factory,
+        options=MultiAgentOptions(enable_followup=False),
+    )
+
+    assert len(client.log_calls) == 2
+    for call in client.log_calls:
+        assert call["minutes"] == 5
+        assert call["request_id"] == "req-99"
+
+
+def test_three_service_shared_request_id_links_all_pairs_without_temporal_downgrade():
+    evidence = [
+        {
+            "evidence_id": "1:s1:1:1",
+            "service": "A-service",
+            "tool": "query_error_logs",
+            "output": {
+                "items": [{
+                    "id": 1, "service_name": "A-service", "error_type": "Timeout",
+                    "message": "failed", "request_id": "R1",
+                    "created_at": "2026-12-11T10:00:00Z",
+                }],
+                "total": 1,
+            },
+        },
+        {
+            "evidence_id": "1:s2:1:1",
+            "service": "B-service",
+            "tool": "query_error_logs",
+            "output": {
+                "items": [{
+                    "id": 2, "service_name": "B-service", "error_type": "Timeout",
+                    "message": "failed", "request_id": "R1",
+                    "created_at": "2026-12-11T10:00:01Z",
+                }],
+                "total": 1,
+            },
+        },
+        {
+            "evidence_id": "1:s3:1:1",
+            "service": "C-service",
+            "tool": "query_error_logs",
+            "output": {
+                "items": [{
+                    "id": 3, "service_name": "C-service", "error_type": "Timeout",
+                    "message": "failed", "request_id": "R1",
+                    "created_at": "2026-12-11T10:00:02Z",
+                }],
+                "total": 1,
+            },
+        },
+    ]
+    links = correlate_services(["A-service", "B-service", "C-service"], evidence)
+    shared = [link for link in links if link.relation_type == "shared_request_id"]
+    temporal = [link for link in links if link.relation_type == "temporal_overlap"]
+    assert temporal == []
+    assert {frozenset((link.source_service, link.target_service)) for link in shared} == {
+        frozenset(("A-service", "B-service")),
+        frozenset(("B-service", "C-service")),
+        frozenset(("A-service", "C-service")),
+    }
+    for link in shared:
+        assert link.confidence == "confirmed_link"
+        assert link.details["directed"] is False
+        assert link.details["involved_services"] == ["A-service", "B-service", "C-service"]
+
+
+def test_verifier_reject_all_blocks_unverified_causal_chain(monkeypatch):
+    bad_chain = "UNVERIFIED_CAUSAL_CHAIN_SENTINEL_REJECT"
+
+    class RejectingModel(CrossServiceModel):
+        def generate_structured(self, system_prompt, user_prompt, response_model):
+            payload = json.loads(user_prompt)
+            if response_model is CrossServiceSynthesis:
+                eids = payload["available_evidence_ids"]
+                order_eid = next(eid for eid in eids if ":service-1:" in eid)
+                inv_eid = next(eid for eid in eids if ":service-2:" in eid)
+                return CrossServiceSynthesis(
+                    summary="wrong summary",
+                    causal_chain=bad_chain,
+                    claims=[CrossServiceClaim(
+                        claim_type="hypothesis",
+                        text="unsupported chain",
+                        evidence_ids=[order_eid, inv_eid],
+                    )],
+                )
+            if response_model is SemanticReview:
+                return SemanticReview(claims=[
+                    {"claim_id": c["claim_id"], "support": "unsupported", "reason": "证据不支持"}
+                    for c in payload["claims"]
+                ])
+            return super().generate_structured(system_prompt, user_prompt, response_model)
+
+    class Trace:
+        def __init__(self, *args):
+            pass
+
+        def record_multi_event(self, **event):
+            pass
+
+        def persist(self, session):
+            pass
+
+    monkeypatch.setattr(multi, "TraceRecorder", Trace)
+    parent = MagicMock(spec=Session)
+    parent.get.return_value = SimpleNamespace()
+    query = "分析 order-service 和 inventory-service 最近的超时故障"
+    routing, planned = multi.prepare_multi_scope(query, IntentRouter(None), Planner(None))
+    result = multi.execute_multi_agent_run(
+        parent,
+        create_default_registry(mcp_client=CrossServiceClient()),
+        RiskChecker(),
+        89,
+        "req-89",
+        query,
+        routing,
+        planned,
+        session_factory=_mock_factory,
+        options=MultiAgentOptions(enable_cross_service_handoff=True, enable_cross_service_llm=True),
+        agents=DiagnosticAgents(RejectingModel()),
+    )
+    assert result.verifier.status == "completed"
+    assert bad_chain not in (result.cross_service_summary or "")
+    assert bad_chain not in (result.final_answer or "")
+
+
+def test_verifier_timeout_blocks_unverified_causal_chain(monkeypatch):
+    bad_chain = "UNVERIFIED_CAUSAL_CHAIN_SENTINEL_TIMEOUT"
+
+    class TimeoutVerifierModel(CrossServiceModel):
+        def generate_structured(self, system_prompt, user_prompt, response_model):
+            payload = json.loads(user_prompt)
+            if response_model is CrossServiceSynthesis:
+                eids = payload["available_evidence_ids"]
+                order_eid = next(eid for eid in eids if ":service-1:" in eid)
+                inv_eid = next(eid for eid in eids if ":service-2:" in eid)
+                return CrossServiceSynthesis(
+                    summary="wrong summary",
+                    causal_chain=bad_chain,
+                    claims=[CrossServiceClaim(
+                        claim_type="hypothesis",
+                        text="unverified timeout chain",
+                        evidence_ids=[order_eid, inv_eid],
+                    )],
+                )
+            if response_model is SemanticReview:
+                raise LLMRequestTimeoutError("verifier timed out")
+            return super().generate_structured(system_prompt, user_prompt, response_model)
+
+    class Trace:
+        def __init__(self, *args):
+            pass
+
+        def record_multi_event(self, **event):
+            pass
+
+        def persist(self, session):
+            pass
+
+    monkeypatch.setattr(multi, "TraceRecorder", Trace)
+    parent = MagicMock(spec=Session)
+    parent.get.return_value = SimpleNamespace()
+    query = "分析 order-service 和 inventory-service 最近的超时故障"
+    routing, planned = multi.prepare_multi_scope(query, IntentRouter(None), Planner(None))
+    result = multi.execute_multi_agent_run(
+        parent,
+        create_default_registry(mcp_client=CrossServiceClient()),
+        RiskChecker(),
+        90,
+        "req-90",
+        query,
+        routing,
+        planned,
+        session_factory=_mock_factory,
+        options=MultiAgentOptions(enable_cross_service_handoff=True, enable_cross_service_llm=True),
+        agents=DiagnosticAgents(TimeoutVerifierModel()),
+    )
+    assert result.verifier.status == "timeout"
+    assert bad_chain not in (result.cross_service_summary or "")
+    assert bad_chain not in (result.final_answer or "")

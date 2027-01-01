@@ -86,6 +86,7 @@ def investigate_service(
     event_sink: Callable[[dict[str, Any]], None] | None = None,
     peer_handoff: dict[str, Any] | None = None,
     initial_tool: str | None = None,
+    log_params: dict[str, Any] | None = None,
 ) -> InvestigationOutcome:
     """Own all mutable branch state; return events for parent-only Trace writes."""
     task_id = f"handoff-{index}" if peer_handoff is not None else ("followup-1" if followup else f"service-{index}")
@@ -113,7 +114,7 @@ def investigate_service(
             if monotonic() >= deadline:
                 task.stop_reason = "task_timeout"
                 break
-            inputs = _tool_inputs(next_tool, service, followup, peer_handoff)
+            inputs = _tool_inputs(next_tool, service, followup, peer_handoff, log_params)
             definition = registry.get_tool(next_tool)
             if definition.risk_level != RiskLevel.LOW or not definition.enabled:
                 raise ValueError("Investigator selected a tool outside LOW read-only permission.")
@@ -298,11 +299,23 @@ def _tool_inputs(
     service: str,
     followup: bool,
     peer_handoff: dict[str, Any] | None = None,
+    log_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if tool == "query_error_logs":
+        params = log_params or {}
+        base_minutes = int(params.get("minutes") or 60)
         wider = followup and (peer_handoff is None or bool(peer_handoff.get("wider_logs")))
-        return {"service_name": service, "minutes": 1_440 if wider else 60,
-                "limit": 20}
+        minutes = max(1_440, base_minutes) if wider else base_minutes
+        result: dict[str, Any] = {
+            "service_name": service,
+            "minutes": minutes,
+            "limit": int(params.get("limit") or 20),
+        }
+        if params.get("request_id"):
+            result["request_id"] = params["request_id"]
+        if params.get("error_type"):
+            result["error_type"] = params["error_type"]
+        return result
     if tool == "search_tickets":
         return {"service_name": service, "limit": 10}
     if peer_handoff and peer_handoff.get("from_service"):

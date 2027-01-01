@@ -25,6 +25,7 @@ class QueryErrorLogsTool(BaseTool[QueryErrorLogsInput, QueryErrorLogsOutput]):
             LogFilters(
                 service_name=tool_input.service_name,
                 error_type=tool_input.error_type,
+                request_id=tool_input.request_id,
                 created_from=now - timedelta(minutes=tool_input.minutes),
                 created_to=now,
                 page=1,

@@ -63,6 +63,8 @@ class Fixture:
         self.services = case["services"]
         self.rows = deepcopy(case["logs"])
         self.ticket = case["ticket"]
+        self.tickets = deepcopy(case.get("tickets", {}))
+        self.knowledge = deepcopy(case.get("knowledge", {}))
         self.fault = case.get("fault")
         self.empty_tools = case.get("empty_tools", [])
         self.empty_initial_logs = case.get("empty_initial_logs", False)
@@ -91,8 +93,11 @@ class Fixture:
             if self.fault == "transient_once":
                 raise MCPTransientConnectionError("controlled transient fixture failure")
             raise RuntimeError("controlled fixture failure")
-        if name == "search_knowledge" or name in self.empty_tools:
+        if name in self.empty_tools:
             output = {"items": [], "total": 0}
+        elif name == "search_knowledge":
+            items = self.knowledge.get(service, [])
+            output = {"items": items[:arguments.get("limit", 5)], "total": len(items)}
         elif name == "query_error_logs" and service == self.services[0] and self.empty_initial_logs and (
                 arguments.get("minutes") == 60 or self.empty_wide_logs):
             output = {"items": [], "total": 0}
@@ -101,14 +106,17 @@ class Fixture:
                 {"id": index, "service_name": row["service"], "level": "ERROR",
                  "error_type": row["error_type"], "message": row["message"],
                  "request_id": row["request_id"], "stack_trace": None,
-                 "created_at": "2026-10-17T00:00:00Z"}
+                 "created_at": row.get("created_at", "2026-10-17T00:00:00Z")}
                 for index, row in enumerate(self.rows, 1) if row["service"] == service
             ]}
             output["total"] = len(output["items"])
+        elif name == "search_tickets" and service in self.tickets and self.tickets[service] is None:
+            output = {"items": [], "total": 0}
         elif name == "search_tickets":
             output = {"total": 1, "items": [{"id": 100 + self.services.index(service),
                 "service_name": service, "title": f"Controlled case for {service}",
-                "content": self.ticket, "resolution": self.ticket, "category": "incident",
+                "content": self.tickets.get(service, self.ticket),
+                "resolution": self.tickets.get(service, self.ticket), "category": "incident",
                 "priority": "high", "status": self.ticket_status, "created_at": "2026-10-17T00:00:00Z",
                 "updated_at": "2026-10-17T00:00:00Z"}]}
         else:
@@ -166,7 +174,8 @@ class SharedInvestigator(DiagnosticAgents):
         super().__init__(llm)
         self.observations, self.findings = {}, {}
 
-    def decide(self, query, task, evidence, remaining, allowed, model_budget, events):
+    def decide(self, query, task, evidence, remaining, allowed, model_budget, events,
+               peer_handoff=None):
         if not model_budget.claim():
             raise LLMServiceError("Model budget exhausted")
         self.observations.update({item["evidence_id"]: item for item in evidence})
@@ -176,6 +185,8 @@ class SharedInvestigator(DiagnosticAgents):
                    "available_evidence_ids": list(self.observations),
                    "remaining_tool_attempts": remaining,
                    "allowed_next_tools": [*allowed, "stop"] if remaining > 0 else ["stop"]}
+        if peer_handoff is not None:
+            payload["peer_handoff"] = peer_handoff
         with bind_trace_sink(_ModelTrace(events, "single_investigator", "enhanced-single", task.task_id)):
             decision = self.llm.generate_structured(SINGLE_PROMPT, json.dumps(payload, ensure_ascii=False), InvestigatorDecision)
         for index, claim in enumerate(decision.claims, 1):
@@ -193,8 +204,9 @@ def run_single(case, registry, model, query, run_id):
     tools, calls = ToolBudget(9), ToolBudget(3 * len(case["services"]) + 1)
     tasks, evidence, events = [], [], []
     deadline = monotonic() + 180
+    factory = lambda: _session_factory(case["services"])
     for index, service in enumerate(case["services"], 1):
-        outcome = investigate_service(_session_factory, registry, run_id, service, index,
+        outcome = investigate_service(factory, registry, run_id, service, index,
                                       tools, Event(), run_deadline=deadline, agents=agents,
                                       query=query, model_budget=calls)
         tasks.append(outcome.task)
@@ -203,7 +215,7 @@ def run_single(case, registry, model, query, run_id):
     followup = multi._followup_candidate(tasks, evidence, tools)
     if followup is not None and monotonic() < deadline:
         index, service, _ = followup
-        outcome = investigate_service(_session_factory, registry, run_id, service, index,
+        outcome = investigate_service(factory, registry, run_id, service, index,
             tools, Event(), followup=True, local_limit=3-tasks[index-1].attempts_used,
             run_deadline=deadline, agents=agents, query=query, model_budget=calls,
             prior_evidence=[item for item in evidence if item["service"] == service])
@@ -251,11 +263,12 @@ def run_variant(case, variant, gateway, run_id):
                        "no_verifier": multi.MultiAgentOptions(enable_verifier=False),
                        "no_followup": multi.MultiAgentOptions(enable_followup=False),
                        "no_retry": multi.MultiAgentOptions(enable_retry=False)}.get(variant)
-            parent = _session_factory()
+            factory = lambda: _session_factory(case["services"])
+            parent = factory()
             routing, planned = multi.prepare_multi_scope(query, IntentRouter(None), Planner(None))
             with patch.object(multi, "TraceRecorder", Trace):
                 result = multi.execute_multi_agent_run(parent, registry, RiskChecker(), run_id, str(run_id),
-                    query, routing, planned, session_factory=_session_factory, options=options,
+                    query, routing, planned, session_factory=factory, options=options,
                     agents=DiagnosticAgents(model)).model_dump(mode="json")
         result["errors"] = [error for task in result["agent_tasks"] for error in task["errors"]]
         # The legacy replay scorer expects analysis.summary; online Single returns
@@ -267,7 +280,10 @@ def run_variant(case, variant, gateway, run_id):
     return {"case_id": case["id"], "variant": variant, "latency_ms": round((perf_counter()-started)*1000, 2),
             "usage": model.usage(), "tool_calls": fixture.calls, "events": events, "result": result,
             "scores": scores, "scoring_v2": assess(case, result),
-            "fixture_hash": digest({k: case[k] for k in ("services", "logs", "ticket")}),
+            "fixture_hash": digest({k: case.get(k) for k in (
+                "services", "logs", "ticket", "tickets", "knowledge", "fault",
+                "empty_tools", "empty_initial_logs", "empty_wide_logs", "ticket_status",
+            )}),
             "human_review": "pending", "llm_cost_usd": None}
 
 
@@ -314,12 +330,16 @@ def main():
     parser.add_argument("--case", default="confirmed_dependency")
     parser.add_argument("--repeats", type=int, choices=range(1, 4), default=1)
     parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=list(VARIANTS[:2]))
+    parser.add_argument("--timeout", type=float, help="Model request timeout; defaults to LLM_TIMEOUT")
     args = parser.parse_args()
     if not args.online:
         parser.error("Use --online to explicitly run the configured model")
     cases = json.loads(CASE_PATH.read_text(encoding="utf-8"))
     case = next(case for case in cases if case["id"] == args.case)
     settings = Settings()
+    timeout = args.timeout if args.timeout is not None else settings.llm_timeout
+    if not 1 <= timeout <= 120:
+        parser.error("--timeout must be between 1 and 120 seconds")
     host = urlparse(settings.llm_base_url or "").hostname
     os.environ["NO_PROXY"] = ",".join(filter(None, [os.environ.get("NO_PROXY"), host, "127.0.0.1", "localhost"]))
     from datetime import datetime, timezone
@@ -328,7 +348,7 @@ def main():
     gateway = LLMService(settings)
     records = []
     try:
-        bounded = gateway.with_request_limits(timeout=30, max_retries=0, max_output_tokens=OUTPUT_LIMIT)
+        bounded = gateway.with_request_limits(timeout=timeout, max_retries=0, max_output_tokens=OUTPUT_LIMIT)
         for repeat in range(args.repeats):
             order = args.variants if repeat % 2 == 0 else list(reversed(args.variants))
             for variant in order:
@@ -343,7 +363,8 @@ def main():
     metadata = {"source_mode": "synthetic_fixture_online_model", "model": settings.llm_model,
                 "model_call_limit": 3*len(case["services"])+1, "tool_limit": 9,
                 "per_service_tool_limit": 3, "token_limit": TOKEN_LIMIT, "max_output_tokens": OUTPUT_LIMIT,
-                "input_char_limit": INPUT_CHAR_LIMIT, "timeout_seconds": 30, "sdk_retries": 0,
+                "input_char_limit": INPUT_CHAR_LIMIT, "timeout_seconds": timeout, "sdk_retries": 0,
+                "llm_trust_env": settings.llm_trust_env,
                 "prompt_hashes": {"single": digest(SINGLE_PROMPT),
                     **{path.name: digest(path.read_text(encoding="utf-8")) for path in (ROOT / "backend/prompts").glob("*.txt")}},
                 "limits": "Byte-based conservative token reservation; actual usage also recorded. Fixture, not live MCP/TiDB. No quality superiority claim.",

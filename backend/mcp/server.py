@@ -97,6 +97,7 @@ def query_error_logs(
     run_id: Annotated[int, Field(ge=1)],
     minutes: Annotated[int, Field(ge=1, le=10_080)] = 60,
     error_type: Annotated[str | None, Field(min_length=1, max_length=128)] = None,
+    request_id: Annotated[str | None, Field(min_length=1, max_length=64)] = None,
     limit: Annotated[int, Field(ge=1, le=100)] = 20,
 ) -> QueryErrorLogsOutput:
     """Query recent WorkPilot error logs for one service."""
@@ -108,6 +109,7 @@ def query_error_logs(
                 "service_name": service_name,
                 "minutes": minutes,
                 "error_type": error_type,
+                "request_id": request_id,
                 "limit": limit,
             }, run_id,
         )

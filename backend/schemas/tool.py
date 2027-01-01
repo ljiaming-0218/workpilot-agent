@@ -34,6 +34,7 @@ class GetTicketDetailOutput(BaseModel):
 class QueryErrorLogsInput(ToolInput):
     service_name: str = Field(min_length=1, max_length=128)
     error_type: str | None = Field(default=None, min_length=1, max_length=128)
+    request_id: str | None = Field(default=None, min_length=1, max_length=64)
     minutes: int = Field(default=60, ge=1, le=10_080)
     limit: int = Field(default=100, ge=1, le=100)
 

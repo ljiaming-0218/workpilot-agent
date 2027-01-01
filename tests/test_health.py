@@ -13,14 +13,16 @@ from backend.main import create_app
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
+    monkeypatch.setattr("backend.main.WorkPilotMCPClient.connect", lambda self: None)
+    monkeypatch.setattr("backend.main.WorkPilotMCPClient.close", lambda self: None)
     settings = Settings(
         _env_file=None,
         mysql_user="unit_test",
         mysql_password="unused",
         mysql_database="unit_test",
     )
-    with TestClient(create_app(settings)) as test_client:
+    with TestClient(create_app(settings, reconcile_approvals=False, verify_schema=False)) as test_client:
         yield test_client
 
 

@@ -65,7 +65,12 @@ def _mcp_database_environment(settings: Settings) -> dict[str, str]:
     return environment
 
 
-def create_app(settings: Settings | None = None, *, reconcile_approvals: bool = True) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    reconcile_approvals: bool = True,
+    verify_schema: bool = True,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         runtime_settings = settings if settings is not None else Settings()
@@ -76,15 +81,19 @@ def create_app(settings: Settings | None = None, *, reconcile_approvals: bool = 
         )
         try:
             app.state.settings = runtime_settings
-            inspector = inspect(engine)
-            job_table = inspector.has_table("durable_jobs")
-            attempt_table = inspector.has_table("durable_job_attempts")
-            if job_table != attempt_table or (runtime_settings.p3_durable_enabled and not job_table):
-                raise RuntimeError("P3 tables are missing or incomplete; run scripts.migrate_p3 first")
-            app.state.p3_schema_present = job_table and attempt_table
-            app.state.p4_schema_present = app.state.p3_schema_present and all(inspector.has_table(name) for name in (
-                "incident_submissions", "investigation_reviews", "investigation_notes",
-            ))
+            if verify_schema:
+                inspector = inspect(engine)
+                job_table = inspector.has_table("durable_jobs")
+                attempt_table = inspector.has_table("durable_job_attempts")
+                if job_table != attempt_table or (runtime_settings.p3_durable_enabled and not job_table):
+                    raise RuntimeError("P3 tables are missing or incomplete; run scripts.migrate_p3 first")
+                app.state.p3_schema_present = job_table and attempt_table
+                app.state.p4_schema_present = app.state.p3_schema_present and all(inspector.has_table(name) for name in (
+                    "incident_submissions", "investigation_reviews", "investigation_notes",
+                ))
+            else:
+                app.state.p3_schema_present = False
+                app.state.p4_schema_present = False
             if (
                 runtime_settings.llm_api_key is not None
                 and runtime_settings.llm_model is not None

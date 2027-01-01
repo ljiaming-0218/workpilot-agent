@@ -168,7 +168,17 @@ def test_console_assets_and_dom_selectors_match(sandbox_client):
 
     resp = sandbox_client.get("/console/")
     assert resp.status_code == 200
+    assert resp.headers.get("cache-control") == "no-cache"
+    assert "styles.css?v=" in resp.text and "app.js?v=" in resp.text
     assert "一键以访客沙箱进入" in resp.text
+
+    css_resp = sandbox_client.get("/console/styles.css")
+    assert css_resp.status_code == 200
+    assert css_resp.headers.get("cache-control") == "no-cache"
+
+    js_resp = sandbox_client.get("/console/app.js")
+    assert js_resp.status_code == 200
+    assert js_resp.headers.get("cache-control") == "no-cache"
 
     html = pathlib.Path("frontend/index.html").read_text(encoding="utf-8")
     js = pathlib.Path("frontend/app.js").read_text(encoding="utf-8")

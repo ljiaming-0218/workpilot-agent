@@ -41,6 +41,15 @@ from backend.tools import create_default_registry
 FRONTEND_DIR = Path(__file__).resolve().parents[1] / "frontend"
 
 
+class RevalidatingStaticFiles(StaticFiles):
+    """Serve console assets with ETag revalidation so deploys never mix stale CSS/JS with new HTML."""
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 def _mcp_database_environment(settings: Settings) -> dict[str, str]:
     """Pass only database configuration to the isolated MCP subprocess."""
     environment = {
@@ -137,7 +146,7 @@ def create_app(settings: Settings | None = None, *, reconcile_approvals: bool = 
 
     application.mount(
         "/console",
-        StaticFiles(directory=FRONTEND_DIR, html=True),
+        RevalidatingStaticFiles(directory=FRONTEND_DIR, html=True),
         name="agent-console",
     )
     return application
